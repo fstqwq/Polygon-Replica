@@ -8,7 +8,6 @@ const {
 } = window.PolygonUI;
 
 const EDITOR_READY_EVENT = "polygonlike:code-editor-ready";
-let suppressBeforeUnload = false;
 
 function tagState(value) {
   const states = {
@@ -41,62 +40,6 @@ function initTagSelects() {
   });
 }
 
-function guardState(form) {
-  return form.__polygonCodeEditorGuard || null;
-}
-
-function initDirtyGuards() {
-  const forms = Array.from(document.querySelectorAll("form[data-code-editor-guard='1']"));
-  if (!forms.length) return;
-  const markDirty = (form) => {
-    const state = guardState(form);
-    if (state && !state.pending) state.dirty = true;
-  };
-  const bindEditor = (textarea) => {
-    if (!textarea || textarea.dataset.codeEditorGuardBound === "1") return;
-    const form = textarea.closest("form[data-code-editor-guard='1']");
-    const editor = findCodeMirrorEditorForTextarea(textarea);
-    if (!form || !editor || typeof editor.on !== "function") return;
-    textarea.dataset.codeEditorGuardBound = "1";
-    editor.on("change", () => markDirty(form));
-  };
-  forms.forEach((form) => {
-    form.__polygonCodeEditorGuard = { dirty: false, pending: false };
-    form.addEventListener("input", (event) => {
-      if (event.target && event.target.name && event.target.type !== "hidden") markDirty(form);
-    });
-    form.addEventListener("change", (event) => {
-      if (event.target && event.target.name && event.target.type !== "hidden") markDirty(form);
-    });
-    form.querySelectorAll("textarea[data-code-editor='1']").forEach(bindEditor);
-  });
-  document.addEventListener(EDITOR_READY_EVENT, (event) => bindEditor(event.detail && event.detail.textarea));
-  window.addEventListener("beforeunload", (event) => {
-    if (suppressBeforeUnload) return;
-    const dirty = forms.some((form) => {
-      const state = guardState(form);
-      return state && state.dirty && !state.pending;
-    });
-    if (!dirty) return;
-    event.preventDefault();
-    event.returnValue = "";
-  });
-}
-
-function setGuardPending(form, pending) {
-  const state = guardState(form);
-  if (state) state.pending = Boolean(pending);
-}
-
-function markSaved(form) {
-  const state = guardState(form);
-  if (state) {
-    state.dirty = false;
-    state.pending = false;
-  }
-  suppressBeforeUnload = true;
-}
-
 function editorError(form, message) {
   const region = form.querySelector("[data-component-editor-error='1']");
   showInlineError(region, message, "Save failed");
@@ -110,6 +53,28 @@ function clearEditorError(form) {
 }
 
 function bindAsyncSave(form, options = {}) {
+  let revision = 0;
+  let savedRevision = 0;
+  const edited = () => { revision += 1; };
+  const fieldEdited = (event) => {
+    if (event.target.name && event.target.type !== "hidden") edited();
+  };
+  form.addEventListener("input", fieldEdited);
+  form.addEventListener("change", fieldEdited);
+  const textarea = form.querySelector("textarea[data-code-editor='1']");
+  const editor = findCodeMirrorEditorForTextarea(textarea);
+  if (editor) editor.on("change", edited);
+  else {
+    document.addEventListener(EDITOR_READY_EVENT, (event) => {
+      if (event.detail.textarea === textarea) findCodeMirrorEditorForTextarea(textarea).on("change", edited);
+    });
+  }
+  window.addEventListener("beforeunload", (event) => {
+    if (revision === savedRevision) return;
+    event.preventDefault();
+    event.returnValue = "";
+  });
+
   form.addEventListener("submit", async (event) => {
     const submitter = event.submitter || null;
     const action = String((submitter && submitter.getAttribute("formaction")) || "").trim();
@@ -121,7 +86,7 @@ function bindAsyncSave(form, options = {}) {
     const normalLabel = String(button.textContent || "Save Source").trim();
     clearEditorError(form);
     syncCodeEditorsInForm(form);
-    setGuardPending(form, true);
+    const submittedRevision = revision;
     setSubmitting(button, normalLabel, "Saving...", true);
     try {
       const data = new FormData(form);
@@ -135,14 +100,16 @@ function bindAsyncSave(form, options = {}) {
       let payload = {};
       try { payload = await response.json(); } catch (_error) { payload = {}; }
       if (response.ok && payload.ok && payload.redirect) {
-        markSaved(form);
-        window.location.assign(String(payload.redirect));
-        return;
+        savedRevision = submittedRevision;
+        if (revision === savedRevision) {
+          window.location.assign(String(payload.redirect));
+          return;
+        }
+        editorError(form, "An earlier version was saved. Save again to include your latest changes.");
+      } else {
+        editorError(form, payload.error || payload.message || "Save failed");
       }
-      setGuardPending(form, false);
-      editorError(form, payload.error || payload.message || "Save failed");
     } catch (_error) {
-      setGuardPending(form, false);
       editorError(form, "Save failed: network error");
     }
     setSubmitting(button, normalLabel, "Saving...", false);
@@ -184,7 +151,6 @@ function initStarterActions() {
 
 function initProblemComponents() {
   initTagSelects();
-  initDirtyGuards();
   initAsyncEditors();
   initStarterActions();
 }

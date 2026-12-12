@@ -1,9 +1,10 @@
+from html.parser import HTMLParser
 from itertools import product
 from urllib.parse import parse_qs, urlsplit
 
 from fastapi.testclient import TestClient
 
-from tests.common import E2ETestBase, runtime
+from tests.common import E2ETestBase, override_config_values, runtime
 
 from app.impl.workspace.context_component_status import generator_status_context
 from app.service.problem.build_config import BuildConfig
@@ -36,6 +37,29 @@ from tests.ui_support import (
     validator_save_source,
     workspace_service,
 )
+
+
+class _SourceEditor(HTMLParser):
+    def __init__(self, path: str) -> None:
+        super().__init__()
+        self.path = path
+        self.read_only = False
+        self.save_actions: list[str] = []
+        self.download = ""
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attributes = dict(attrs)
+        if tag == "textarea" and attributes.get("data-code-path") == self.path:
+            self.read_only = "readonly" in attributes
+        elif tag == "form":
+            action = attributes.get("action") or ""
+            if urlsplit(action).path.endswith("/save-source"):
+                self.save_actions.append(action)
+        elif tag == "a":
+            href = attributes.get("href") or ""
+            url = urlsplit(href)
+            if url.path.endswith("/files/download") and parse_qs(url.query).get("path") == [self.path]:
+                self.download = href
 
 
 class TestUIComponents(UIHelpersMixin, E2ETestBase):
@@ -141,6 +165,34 @@ class TestUIComponents(UIHelpersMixin, E2ETestBase):
             runtime.judgehost_task_service.status()["queue"],
             {"queued": 0, "leased": 0, "completed": 0, "failed": 0},
         )
+
+    def test_truncated_source_is_downloadable_and_protected_from_form_submission(self) -> None:
+        from app.main import app
+
+        ws = Path(workspace_service.ensure_workspace(self.problem, self.user))
+        user_id = workspace_service.known_user_id(self.user)
+        self.assertIsNotNone(user_id)
+        token = runtime.auth_service.create_session_for_user(int(user_id))
+        source = b"// source\n" * 150 + b"int main() {}\n"
+        with TestClient(app, base_url="https://testserver") as client:
+            client.cookies.set(runtime.config_values.AUTH_COOKIE_NAME, token)
+            override_config_values(self, runtime.config_values, WORKSPACE_FILE_VIEW_CHAR_LIMIT=1024)
+            for page, path in (
+                ("generators", "generators/large.cpp"),
+                ("solutions/editor", "solutions/large.cpp"),
+            ):
+                with self.subTest(page=page):
+                    (ws / path).write_bytes(source)
+                    response = client.get(f"/problems/{self.problem}/{page}", params={"path": path})
+                    self.assertEqual(response.status_code, 200)
+                    editor = _SourceEditor(path)
+                    editor.feed(response.text)
+                    self.assertTrue(editor.read_only)
+                    self.assertEqual(editor.save_actions, [])
+                    self.assertTrue(editor.download)
+                    download = client.get(editor.download)
+                    self.assertEqual(download.status_code, 200)
+                    self.assertEqual(download.content, source)
 
     def test_generators_page_supports_drafts_and_source_save(self) -> None:
         ws = Path(workspace_service.ensure_workspace(self.problem, self.user))

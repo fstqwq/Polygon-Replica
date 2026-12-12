@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_component_forms.html" import truncated_source_preview with context %}
 {% block page_styles %}<link rel="stylesheet" href="{{ static_asset_url('css/25_code_editor.css') }}" /><link rel="stylesheet" href="{{ static_asset_url('css/solutions.css') }}" />{% endblock %}
 {% block page_scripts %}{% include "_editor_assets.html" %}{% endblock %}
 {% block content %}
@@ -13,7 +14,11 @@
     </div>
     {% if selected_exists %}<code class="component-workbench-path">{{ selected }}</code>{% endif %}
   </div>
-  <form id="solution-save-form" class="form-stack component-source-form" method="post" action="{{ problem_href('solutions_save_source') }}" data-code-editor-guard="1">
+  {% if content_truncated %}
+  {{ truncated_source_preview(selected, content, content_char_limit) }}
+  <a class="linkish" href="{{ problem_href('problem_solutions', query={'path': selected}) }}">Back to solutions</a>
+  {% else %}
+  <form id="solution-save-form" class="form-stack component-source-form" method="post" action="{{ problem_href('solutions_save_source') }}">
     {% if selected_exists %}
     <input type="hidden" name="source_path" value="{{ selected }}" />
     {% else %}
@@ -36,14 +41,12 @@
       </select>
     </div>
     <textarea name="content" data-code-editor="1" data-code-path="{{ selected }}" data-code-height="420">{{ content }}</textarea>
-    {% if content_truncated %}
-    <p class="muted">Showing first {{ content_char_limit }} characters.</p>
-    {% endif %}
     <div class="form-row component-editor-actions">
       <button class="btn primary-action" id="solution-save-submit" type="submit">Save solution</button>
       <a class="linkish" href="{{ problem_href('problem_solutions', query={'path': selected}) }}">Back to solutions</a>
     </div>
     <div id="solution-save-error" class="flash flash-inline component-editor-error" data-component-editor-error="1"{% if not editor_error %} hidden{% endif %}>{{ editor_error }}</div>
   </form>
+  {% endif %}
 </section>
 {% endblock %}
