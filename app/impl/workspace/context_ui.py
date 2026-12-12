@@ -62,8 +62,6 @@ from app.service.problem.context import (
 from app.service.problem.readiness import PackageReadiness, WorkspaceReadinessSubject
 from app.service.problem.runtime_config import problem_config_limits
 from app.service.repository.git import StatusChangeSummary
-from app.service.repository.revision import workspace_revision_info
-from app.service.workspace.state import WorkspaceStatus
 
 logger = logging.getLogger(__name__)
 
@@ -84,18 +82,8 @@ def _system_limit_info() -> SystemLimitInfo:
     }
 
 
-def _published_build_text(workspace: Path, head_commit: str) -> str | None:
-    if not head_commit:
-        return None
-    result = run_git(
-        [
-            "git",
-            "-C",
-            str(workspace),
-            "show",
-            f"{head_commit}:config/build.json",
-        ]
-    )
+def _published_build_text(workspace: Path) -> str | None:
+    result = run_git(["git", "-C", str(workspace), "show", "HEAD:config/build.json"])
     return result.stdout if result.returncode == 0 else None
 
 
@@ -199,7 +187,7 @@ def page_ctx(
         access = workspace_access_context(problem_id, user_id)
         require_read_access({'access': access})
         if refresh_status:
-            # Provision without the lock-side refresh; the explicit refresh below updates DB once.
+            # Refresh once after any fast-forward and source repair.
             runtime().workspace_service.ensure_workspace(problem, user, refresh_status=False)
         base_ctx = runtime().workspace_service.workspace_context(
             problem,
@@ -217,37 +205,14 @@ def page_ctx(
         workspace_id=int(ctx['workspace']['id']),
         problem_access=access,
     )
-    workspace_path = Path(ctx['workspace']['path'])
     auto_updated = False
-    if refresh_status:
-        try:
-            auto_updated = runtime().workspace_merge_service.advance_clean_workspace(workspace_path)
-        except Exception:
-            logger.exception("clean workspace auto-update failed for %s", problem)
-    ctx['workspace_auto_update_message'] = (
-        'Workspace updated to the published revision.' if auto_updated else ''
-    )
-    undo_context = runtime().workspace_merge_service.undo_context(workspace_path)
-    ctx['workspace_merge_result'] = undo_context
-    ctx['workspace_has_merge_undo'] = undo_context is not None
-    if refresh_status:
-        live_status: WorkspaceStatus | None = None
-        try:
-            live_status = runtime().workspace_service.refresh_workspace_status_with_ids(
-                workspace_path,
-                ctx['problem']['id'],
-                ctx['user']['id'],
-            )
-        except Exception:
-            live_status = None
-        if live_status is not None:
-            ctx['workspace']['branch'] = live_status['branch']
-            ctx['workspace']['head_commit'] = live_status['head_commit']
-            ctx['workspace']['dirty'] = live_status['dirty']
-    workspace_branch = ctx['workspace']['branch']
-    workspace_head = ctx['workspace']['head_commit']
-    workspace_dirty = bool(ctx['workspace']['dirty'])
-    with runtime().workspace_service.workspace_lock(workspace_path):
+    with runtime().workspace_service.workspace_context_lock(ctx) as workspace_path:
+        if refresh_status:
+            try:
+                auto_updated = runtime().workspace_merge_service.advance_clean_workspace_locked(workspace_path)
+            except Exception:
+                logger.exception("clean workspace auto-update failed for %s", problem)
+        undo_context = runtime().workspace_merge_service.undo_context(workspace_path)
         source_state = inspect_authoring_source(
             workspace_path,
             problem_limits=problem_config_limits(runtime().config_values),
@@ -258,27 +223,13 @@ def page_ctx(
                 "STATEMENT_SAMPLE_MAX_BYTES"
             ),
             allow_repair=bool(ctx['workspace_access']['can_write']),
-            published_build_text=_published_build_text(
-                workspace_path,
-                workspace_head,
-            ),
+            published_build_text=_published_build_text(workspace_path),
         )
-    if source_state['build_normalized']:
-        workspace_dirty = True
-        ctx['workspace']['dirty'] = 1
-        try:
-            normalized_status = runtime().workspace_service.refresh_workspace_status_with_ids(
-                workspace_path,
-                int(ctx['problem']['id']),
-                int(ctx['user']['id']),
-            )
-            ctx['workspace']['head_commit'] = normalized_status['head_commit']
-            ctx['workspace']['dirty'] = normalized_status['dirty']
-        except Exception:
-            logger.exception(
-                "workspace status refresh after source normalization failed for %s",
-                problem,
-            )
+    ctx['workspace_auto_update_message'] = (
+        'Workspace updated to the published revision.' if auto_updated else ''
+    )
+    ctx['workspace_merge_result'] = undo_context
+    ctx['workspace_has_merge_undo'] = undo_context is not None
     ctx['source'] = source_state
     general_cfg = source_state['problem']
     build_cfg = source_state['build']
@@ -287,13 +238,6 @@ def page_ctx(
     time_limit_ms = metadata['time_limit_ms']
     memory_limit_mb = metadata['memory_limit_mb']
     ctx['system_limit_info'] = _system_limit_info()
-    workspace_revision = workspace_revision_info(
-        workspace_path,
-        workspace_branch,
-        workspace_head=workspace_head,
-        workspace_dirty=workspace_dirty,
-    )
-    workspace_needs_update = workspace_revision['upstream_higher']
     if safe_mode == 'interactive':
         checker_status: CheckerComponentContext = {
             'mode': 'not-applicable',
@@ -425,15 +369,16 @@ def page_ctx(
             workspace_changes = empty_changes
     else:
         workspace_changes = empty_changes
+    workspace = ctx['workspace']
     readiness_subject: WorkspaceReadinessSubject = {
-        'problem_id': int(ctx['problem']['id']),
-        'workspace_id': int(ctx['workspace']['id']),
+        'problem_id': workspace['problem_id'],
+        'workspace_id': workspace['id'],
         'workspace_path': workspace_path,
-        'head_commit': workspace_head,
-        'dirty': workspace_dirty,
-        'local_revision': workspace_revision['local'],
-        'upstream_revision': workspace_revision['upstream'],
-        'needs_update': workspace_needs_update,
+        'head_commit': workspace['head_commit'],
+        'dirty': bool(workspace['dirty']),
+        'local_revision': workspace['revision_local'],
+        'upstream_revision': workspace['revision_upstream'],
+        'needs_update': bool(workspace['revision_upstream_higher']),
     }
     try:
         readiness = runtime().problem_readiness_service.readiness(

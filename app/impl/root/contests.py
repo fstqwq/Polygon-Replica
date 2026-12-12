@@ -81,12 +81,7 @@ def _render_contest_import_review_page(
     package_name = package_name_obj.strip() if isinstance(package_name_obj, str) else ""
     draft_rows_raw = draft.get("problem_rows")
     draft_rows = [dict(item) for item in draft_rows_raw] if isinstance(draft_rows_raw, list) else []
-    user_obj = gctx.get("user")
-    owner = ""
-    if isinstance(user_obj, dict):
-        owner_obj = user_obj.get("username")
-        if isinstance(owner_obj, str):
-            owner = owner_obj.strip()
+    owner = gctx["user"]["username"]
     rows, rows_have_error = _build_problem_slug_review_rows(owner, draft_rows, problem_slug_overrides)
     slug_state = _contest_slug_review_state(contest_slug_input, package_name)
     slug_input_value = contest_slug_input.strip() if isinstance(contest_slug_input, str) else ""
@@ -114,7 +109,6 @@ def _render_contest_import_review_page(
         "contest_import_review.html",
         {
             "user": gctx["user"],
-            "default_problem": gctx["default_problem"],
             "active_main": "contests",
             "draft_id": draft_id,
             "package_name": package_name,
@@ -139,7 +133,17 @@ def contests_root_page(request: Request, user: str = "", q: str = ""):
         limit=entries_limit,
         query=q,
     )
-    return template_response(request, 'root_contests.html', {'user': gctx['user'], 'default_problem': gctx['default_problem'], 'entries': entries, 'entries_limit': entries_limit, 'query': q.strip(), 'active_main': 'contests'})
+    return template_response(
+        request,
+        "root_contests.html",
+        {
+            "user": gctx["user"],
+            "entries": entries,
+            "entries_limit": entries_limit,
+            "query": q.strip(),
+            "active_main": "contests",
+        },
+    )
 
 def contests_root_create(request: Request, user: str = "", contest_slug: str = Form(...), contest_title: str = Form(...)):
     active_user = _active_root_user(request, user)

@@ -11,7 +11,6 @@ from app.impl.auth.session import has_sudo_session
 from app.impl.auth.shared import redirect_response, safe_next_path
 from app.impl.runtime.dependency import runtime
 from app.impl.workspace.access import require_write_access
-from app.impl.workspace.context import global_user_ctx
 from app.impl.workspace.context_operation import (
     read_build_config,
     write_build_config,
@@ -197,30 +196,6 @@ def rename_component_source(
     except HTTPException as exc:
         msg = str(exc.detail)
     return redirect_response(redirect_url_for_path(source_for_redirect), status_code=303, message=msg)
-
-
-def _settings_user_ctx(user: str) -> dict:
-    gctx = global_user_ctx(user)
-    if not isinstance(user_row_raw := gctx.get("user"), dict):
-        raise HTTPException(status_code=400, detail="invalid user")
-    if not isinstance(user_id := user_row_raw.get("id"), int) or not isinstance(username := user_row_raw.get("username"), str):
-        raise HTTPException(status_code=400, detail="invalid user")
-    is_system_admin = user_row_raw.get("is_system_admin")
-    if not isinstance(is_system_admin, int) or isinstance(is_system_admin, bool):
-        raise HTTPException(status_code=400, detail="invalid user")
-    user_row = {
-        "id": user_id,
-        "username": username,
-        "is_system_admin": is_system_admin,
-    }
-    if user_id <= 0 or not username:
-        raise HTTPException(status_code=400, detail="invalid user")
-    default_problem = gctx.get("default_problem")
-    if default_problem is None:
-        default_problem = ""
-    elif not isinstance(default_problem, str):
-        raise HTTPException(status_code=400, detail="invalid default problem")
-    return {"user": user_row, "default_problem": default_problem}
 
 
 def _sudo_redirect_for_destructive(

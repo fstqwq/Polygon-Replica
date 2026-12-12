@@ -9,7 +9,6 @@ from app.service.repository.workspace import GlobalUserContext
 
 class GlobalUserPageContext(TypedDict):
     user: GlobalUserContext
-    default_problem: str
 
 
 
@@ -27,7 +26,4 @@ def global_user_ctx(username: str) -> GlobalUserPageContext:
         row = runtime().workspace_service.global_user_context(safe_user)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    return {
-        "user": row,
-        "default_problem": runtime().workspace_service.default_problem_slug_for_username(safe_user),
-    }
+    return {"user": row}

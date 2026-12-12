@@ -736,7 +736,7 @@ class TestUIWorkspace(UIHelpersMixin, E2ETestBase):
         self.assertNotIn("validator_source", build_cfg)
         self.assertNotIn("accepted_solution_source", build_cfg)
 
-    def test_workspace_normalizes_legacy_build(self) -> None:
+    def test_workspace_lists_legacy_build_repair_as_an_unpublished_change(self) -> None:
         ws = Path(workspace_service.ensure_workspace("alice/sample", "alice"))
         build_path = ws / "config" / "build.json"
         build_path.write_text(
@@ -750,6 +750,9 @@ class TestUIWorkspace(UIHelpersMixin, E2ETestBase):
             + "\n",
             encoding="utf-8",
         )
+        with workspace_service.workspace_lock(ws):
+            published = git_service.commit(ws, "legacy build", "alice", "alice@example.test")
+            workspace_service.publish(ws, git_service=git_service)
 
         response = workspace_page(
             _request("/problems/alice/sample/workspace"),
@@ -762,6 +765,9 @@ class TestUIWorkspace(UIHelpersMixin, E2ETestBase):
             json.loads(build_path.read_text(encoding="utf-8")),
             {"accepted_solution_source": "solutions/std.cpp"},
         )
+        state = workspace_service.workspace_context("alice/sample", "alice")["workspace"]
+        self.assertEqual(state["head_commit"], published)
+        self.assertEqual(state["dirty"], 1)
 
     def test_workspace_keeps_malformed_build_editable_without_rewriting_it(self) -> None:
         ws = Path(workspace_service.ensure_workspace("alice/sample", "alice"))
@@ -850,9 +856,8 @@ class TestUIWorkspace(UIHelpersMixin, E2ETestBase):
         live_status = workspace_service.read_workspace_status(ws)
         live_revision = workspace_revision_info(
             ws,
-            str(live_status.get("branch") or "main"),
-            workspace_head=str(live_status.get("head_commit") or ""),
-            workspace_dirty=bool(live_status.get("dirty")),
+            live_status["branch"],
+            workspace_head=live_status["head_commit"],
         )
         self.assertEqual(str(after["branch"] or ""), str(live_status.get("branch") or ""))
         self.assertEqual(str(after["head_commit"] or ""), str(live_status.get("head_commit") or ""))

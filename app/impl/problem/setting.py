@@ -21,8 +21,8 @@ from app.impl.auth.shared import (
     set_user_password_verifier,
     template_response,
 )
-from app.impl.problem.shared import _settings_user_ctx
 from app.impl.runtime.dependency import runtime
+from app.impl.workspace.context import global_user_ctx
 from app.main_util import form_text
 from app.service.auth.password_hash import password_verifier_storage_hash
 
@@ -33,9 +33,8 @@ def settings_page(
     request: Request,
     user: Annotated[str, Depends(require_session_user)],
 ):
-    ctx = _settings_user_ctx(user)
-    user_row = dict(ctx["user"])
-    auth_row = lookup_user_auth(str(user_row["username"]))
+    user_row = global_user_ctx(user)["user"]
+    auth_row = lookup_user_auth(user_row["username"])
     current_salt = str(auth_row["password_salt"] or "").strip().lower() if auth_row is not None else ""
     try:
         current_iters = (
@@ -46,7 +45,7 @@ def settings_page(
     except (TypeError, ValueError):
         current_iters = runtime().config_values.integer("PASSWORD_HASH_ITERS")
     if not _K.HEX_32_RE.fullmatch(current_salt):
-        current_salt = dummy_password_salt_hex(str(user_row["username"]))
+        current_salt = dummy_password_salt_hex(user_row["username"])
     if current_iters <= 0:
         current_iters = runtime().config_values.integer("PASSWORD_HASH_ITERS")
     return template_response(

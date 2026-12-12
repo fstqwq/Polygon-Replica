@@ -118,46 +118,50 @@ class WorkspaceMergeService:
     def advance_clean_workspace(self, workspace: Path) -> bool:
         """Fast-forward a clean workspace without creating merge or undo state."""
         with self._workspace_service.workspace_lock(workspace):
-            workspace_base_head = self.workspace_base_head(workspace)
-            published_head = self.published_head(workspace)
-            if not published_head or workspace_base_head == published_head:
-                return False
-            status = run_git(
+            return self.advance_clean_workspace_locked(workspace)
+
+    def advance_clean_workspace_locked(self, workspace: Path) -> bool:
+        """Caller holds the workspace lock through fast-forward and status refresh."""
+        workspace_base_head = self.workspace_base_head(workspace)
+        published_head = self.published_head(workspace)
+        if not published_head or workspace_base_head == published_head:
+            return False
+        status = run_git(
+            [
+                "git",
+                "-C",
+                str(workspace),
+                "status",
+                "--porcelain",
+                "--untracked-files=all",
+            ]
+        )
+        if status.returncode != 0:
+            raise RuntimeError(status.stderr or status.stdout or "failed to inspect workspace files")
+        if status.stdout.strip():
+            return False
+        self._git(workspace, "fetch", "--quiet", "origin", published_head)
+        if workspace_base_head:
+            ancestor = run_git(
                 [
                     "git",
                     "-C",
                     str(workspace),
-                    "status",
-                    "--porcelain",
-                    "--untracked-files=all",
+                    "merge-base",
+                    "--is-ancestor",
+                    workspace_base_head,
+                    published_head,
                 ]
             )
-            if status.returncode != 0:
-                raise RuntimeError(status.stderr or status.stdout or "failed to inspect workspace files")
-            if status.stdout.strip():
+            if ancestor.returncode != 0:
                 return False
-            self._git(workspace, "fetch", "--quiet", "origin", published_head)
-            if workspace_base_head:
-                ancestor = run_git(
-                    [
-                        "git",
-                        "-C",
-                        str(workspace),
-                        "merge-base",
-                        "--is-ancestor",
-                        workspace_base_head,
-                        published_head,
-                    ]
-                )
-                if ancestor.returncode != 0:
-                    return False
-                self._git(workspace, "merge", "--ff-only", "--quiet", published_head)
-            else:
-                self._git(workspace, "reset", "--hard", published_head)
-            if self.workspace_base_head(workspace) != published_head:
-                raise RuntimeError("failed to update workspace to the published revision")
-            self.clear_undo(workspace)
-            return True
+            self._git(workspace, "merge", "--ff-only", "--quiet", published_head)
+        else:
+            self._git(workspace, "reset", "--hard", published_head)
+        if self.workspace_base_head(workspace) != published_head:
+            raise RuntimeError("failed to update workspace to the published revision")
+        self.clear_undo(workspace)
+        return True
 
     @staticmethod
     def _is_hidden(rel: PurePosixPath) -> bool:

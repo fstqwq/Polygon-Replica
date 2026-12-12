@@ -167,7 +167,6 @@ def workspace_revision_info(
     branch: str = "main",
     *,
     workspace_head: str | None = None,
-    workspace_dirty: bool | None = None,
 ) -> WorkspaceRevisionInfo:
     safe_branch = str(branch or "main").strip() or "main"
     if any((ch.isspace() for ch in safe_branch)):

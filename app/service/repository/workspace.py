@@ -7,7 +7,7 @@ import shutil
 import sqlite3
 import threading
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 import re
@@ -384,16 +384,6 @@ class WorkspaceService:
             return []
         return sorted({line.strip() for line in proc.stdout.splitlines() if line.strip()})
 
-    def default_problem_slug_for_username(self, username: str, *, limit: int = 1) -> str:
-        user_id = self.known_user_id(username)
-        if user_id is None:
-            return ""
-        items = self.access_query.accessible_problem_slugs(
-            user_id,
-            limit=max(1, int(limit)),
-        )
-        return items[0] if items else ""
-
     def accessible_problem_slugs(self, user_id: int, *, limit: int = 1) -> list[str]:
         return self.access_query.accessible_problem_slugs(
             user_id,
@@ -504,7 +494,6 @@ class WorkspaceService:
             if refresh_status:
                 with self.workspace_lock(workspace):
                     self._ensure_main_checkout(workspace)
-                    self._refresh_workspace_status_with_ids(workspace, int(p["id"]), int(u["id"]))
             return workspace
 
         with self._workspace_provision_lock(workspace.parent, problem):
@@ -533,7 +522,7 @@ class WorkspaceService:
                 self._store.update_workspace_path(int(p["id"]), int(u["id"]), str(workspace))
 
             if refresh_status:
-                self._refresh_workspace_status_with_ids(workspace, int(p["id"]), int(u["id"]))
+                self.refresh_workspace_status_with_ids(workspace, p["id"], u["id"])
         return workspace
 
     def _ensure_main_checkout(self, workspace: Path) -> None:
@@ -624,7 +613,7 @@ class WorkspaceService:
         # Keep newly-created repositories at v0 without an automatic initial commit.
         run_git(["git", "-C", str(workspace), "symbolic-ref", "HEAD", "refs/heads/main"])
 
-    def _refresh_workspace_status_with_ids(self, workspace: Path, problem_id: int, user_id: int) -> WorkspaceStatus:
+    def refresh_workspace_status_with_ids(self, workspace: Path, problem_id: int, user_id: int) -> WorkspaceStatus:
         with self._publication_lock(problem_id):
             return self._read_and_store_workspace_status(workspace, problem_id, user_id)
 
@@ -678,7 +667,6 @@ class WorkspaceService:
             workspace,
             branch,
             workspace_head=head,
-            workspace_dirty=bool(dirty),
         )
         self._store.update_workspace_status(
             problem_id,
@@ -696,9 +684,6 @@ class WorkspaceService:
         )
         return {"branch": branch, "head_commit": head, "dirty": dirty}
 
-    def refresh_workspace_status_with_ids(self, workspace: Path, problem_id: int, user_id: int) -> WorkspaceStatus:
-        return self._refresh_workspace_status_with_ids(workspace, int(problem_id), int(user_id))
-
     def refresh_workspace_status_by_path(self, workspace: Path) -> WorkspaceStatus | None:
         safe_workspace = Path(workspace).resolve()
         if not safe_workspace.exists() or not safe_workspace.is_dir():
@@ -709,10 +694,10 @@ class WorkspaceService:
         identity = self._store.workspace_identity_by_path(str(safe_workspace))
         if identity is None:
             return None
-        return self._refresh_workspace_status_with_ids(
+        return self.refresh_workspace_status_with_ids(
             safe_workspace,
-            int(identity["problem_id"]),
-            int(identity["user_id"]),
+            identity["problem_id"],
+            identity["user_id"],
         )
 
     def read_workspace_status(self, workspace: Path) -> WorkspaceStatus:
@@ -1018,7 +1003,7 @@ class WorkspaceService:
         return snap
 
     @contextmanager
-    def workspace_lock(self, workspace: Path):
+    def _locked_checkout(self, workspace: Path) -> Iterator[None]:
         lock_path = self._workspace_lock_path(workspace)
         with self._exclusive_lock_file(lock_path, "workspace", remove_after=False):
             recover_workspace_swap(workspace)
@@ -1031,4 +1016,22 @@ class WorkspaceService:
                 except Exception:
                     pass
                 raise
+
+    @contextmanager
+    def workspace_lock(self, workspace: Path) -> Iterator[None]:
+        with self._locked_checkout(workspace):
+            yield
             self.refresh_workspace_status_by_path(workspace)
+
+    @contextmanager
+    def workspace_context_lock(self, context: WorkspaceContext) -> Iterator[Path]:
+        """Keep checkout changes and the resulting page and list state under one lock."""
+        state = context["workspace"]
+        workspace = Path(state["path"])
+        with self._locked_checkout(workspace):
+            yield workspace
+            self.refresh_workspace_status_with_ids(workspace, state["problem_id"], state["user_id"])
+            refreshed = self._store.workspace_row(state["problem_id"], state["user_id"])
+            if refreshed is None or refreshed["id"] != state["id"]:
+                raise RuntimeError("workspace changed during inspection")
+            context["workspace"] = refreshed

@@ -45,7 +45,6 @@ def problems_root_page(request: Request, user: str = "", q: str = ""):
         'root_problems.html',
         {
             'user': gctx['user'],
-            'default_problem': gctx['default_problem'],
             'entries': entries,
             'entries_limit': entries_limit, 'query': q.strip(),
             'active_main': 'problems',
