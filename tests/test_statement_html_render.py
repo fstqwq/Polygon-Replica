@@ -436,6 +436,46 @@ Following paragraph beside the image.
             ["001.in"],
         )
 
+    def test_invalid_workspace_inputs_return_diagnostics_before_rendering(self) -> None:
+        workspace = self._workspace_path()
+        for relative, invalid, diagnostic in (
+            ("tests/spec.json", '{"tests":[{"id":"001","kind":"generator"}]}', "tests/spec.json"),
+            (
+                "tests/spec.json",
+                '{"tests":[{"id":"001","kind":"manual","sample":true,'
+                '"sample_json":{"presentation":[]}}]}',
+                "sample_json.presentation",
+            ),
+            (
+                "tests/spec.json",
+                '{"tests":[{"id":"001","kind":"manual","sample":true,'
+                '"sample_json":{"presentation":"interaction","passes":'
+                '[{"events":[{"source":{},"content":"hello"}]}]}}]}',
+                "events[1].source",
+            ),
+            ("config/problem.json", "{", "config/problem.json"),
+        ):
+            with self.subTest(source=relative, diagnostic=diagnostic):
+                source = workspace / relative
+                original = source.read_bytes()
+                try:
+                    source.write_text(invalid, encoding="utf-8")
+                    html = problem_statement_html_page(
+                        _request(f"/problems/{self.problem}/statement/html"),
+                        self.problem,
+                        self.user,
+                    )
+                    pdf = problem_statement_pdf_page(self.problem, self.user)
+                    for response in (html, pdf):
+                        self.assertEqual(response.status_code, 422)
+                        self.assertIn(diagnostic, response.body.decode("utf-8"))
+                finally:
+                    source.write_bytes(original)
+        recovered = problem_statement_html_page(
+            _request(f"/problems/{self.problem}/statement/html"), self.problem, self.user,
+        )
+        self.assertEqual(recovered.status_code, 200)
+
     def test_preview_preparation_failure_returns_diagnostic_response(self) -> None:
         workspace = Path(
             runtime.workspace_service.workspace_context(

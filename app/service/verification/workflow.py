@@ -20,10 +20,7 @@ from app.service.verification.execution import (
     VerificationExecutionService,
 )
 from app.service.verification.execution_plan import VerificationExecutionPlanner
-from app.service.verification.identity import (
-    canonical_verification_id,
-    new_verification_id,
-)
+from app.service.verification.identity import new_verification_id
 from app.service.verification.lifecycle import (
     ActivationPlan,
     SanityFinish,
@@ -840,82 +837,52 @@ class VerificationWorkflow:
         self._runtime_blob_store = runtime_blob_store
         self._task_store = task_store
 
-    def run_workspace(
+    def run_sample_snapshot(
         self,
         problem: str,
         username: str,
-        commit: str | None = None,
         *,
-        sample_only: bool = False,
-        verification_id: str = "",
-        service_class: str = "background",
+        problem_id: int,
+        workspace_id: int,
+        workspace_head: str,
+        workspace_dirty: bool,
+        snapshot: Path,
+        manifest: VerificationManifest,
     ) -> str:
-        """Admit and synchronously execute one workspace verification."""
+        """Run foreground samples on the caller's frozen statement source.
 
-        context = self._workspace_service.workspace_context(
-            problem,
-            username,
+        The preview keeps the snapshot until rendering finishes, including
+        when admission or execution fails.
+        """
+        verification_id = new_verification_id()
+        admission = self._verification_service.admit_verification(
+            VerificationAdmission(
+                verification_id=verification_id,
+                problem_id=problem_id,
+                workspace_id=workspace_id,
+                signature=manifest.signature,
+                source_commit="",
+                kind=Kind.SAMPLE.value,
+            )
         )
-        workspace = Path(str(context["workspace"]["path"])).resolve()
-        problem_id = int(context["problem"]["id"])
-        workspace_id = int(context["workspace"]["id"])
-        status = self._workspace_service.read_workspace_status(workspace)
-        workspace_head = str(status.get("head_commit") or "")
-        workspace_dirty = bool(status.get("dirty"))
-        source_commit = ""
-        if commit:
-            source_commit = self._workspace_service.resolve_commit(workspace, commit)
-            snapshot = self._workspace_service.create_snapshot(
-                workspace,
-                source_commit,
-            )
-            workspace_dirty = False
-        else:
-            snapshot = self._workspace_service.create_snapshot(
-                workspace,
-                None,
-                workspace_head=workspace_head,
-                workspace_dirty=workspace_dirty,
-            )
-        try:
-            manifest = verification_manifest(snapshot)
-            target_id = (
-                canonical_verification_id(verification_id)
-                if verification_id
-                else new_verification_id()
-            )
-            kind = Kind.SAMPLE.value if sample_only else Kind.ALL.value
-            admission = self._verification_service.admit_verification(
-                VerificationAdmission(
-                    verification_id=target_id,
-                    problem_id=problem_id,
-                    workspace_id=workspace_id,
-                    signature=manifest.signature,
-                    source_commit=source_commit,
-                    kind=kind,
-                )
-            )
-        except Exception:
-            shutil.rmtree(snapshot.parent, ignore_errors=True)
-            raise
         if admission.outcome != "admitted":
-            shutil.rmtree(snapshot.parent, ignore_errors=True)
-            raise RuntimeError(f"verification already exists: {target_id}")
+            raise RuntimeError(f"verification already exists: {verification_id}")
         self.run(
             problem,
             username,
             problem_id=problem_id,
             workspace_id=workspace_id,
-            workspace_head=source_commit or workspace_head,
+            workspace_head=workspace_head,
             workspace_dirty=workspace_dirty,
             targets=[],
-            verification_id=target_id,
-            sample_only=sample_only,
+            verification_id=verification_id,
+            sample_only=True,
             snapshot_root_override=snapshot,
+            retain_snapshot_override=True,
             manifest=manifest,
-            service_class=service_class,
+            service_class="foreground",
         )
-        return target_id
+        return verification_id
 
     def run(
         self,

@@ -81,7 +81,7 @@ def _interaction_pass(
             label=event_label,
         )
         source = raw_event.get("source")
-        if source not in {"interactor", "solution"}:
+        if source not in ("interactor", "solution"):
             raise ValueError(
                 f"{event_label}.source: must be 'interactor' or 'solution'"
             )
@@ -111,7 +111,7 @@ def normalize_sample_json(raw: object, *, max_bytes: int) -> SampleJson | None:
         label="sample_json",
     )
     presentation = raw.get("presentation")
-    if presentation not in {"pair", "interaction"}:
+    if presentation not in ("pair", "interaction"):
         raise ValueError("sample_json.presentation: must be 'pair' or 'interaction'")
     raw_passes = raw.get("passes")
     if not isinstance(raw_passes, list) or not raw_passes:

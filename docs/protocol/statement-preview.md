@@ -110,7 +110,9 @@ diagnostic instead of exposing the failure as an unhandled server error.
 
 ## Identity and invalidation
 
-A preview identity contains the subject, source, language, output kind, source revision or content, statement resources, sample evidence, and explicit output options. Tool, renderer, package, executable, container, and toolchain versions are excluded.
+A preview identity contains the subject, source, language, output kind, source revision or content, statement resources, sample evidence, and explicit output options. Toolchain, executable, and container versions are excluded.
+
+Workspace identities include the parsed problem configuration and test specification even when the samples require no execution. Dynamic sample verification and rendering consume one frozen snapshot. The preview owns the snapshot through rendering and releases it on success or failure. Invalid workspace configuration or test specifications produce a diagnostic response with HTTP 422 for single-problem previews.
 
 All preview records and payloads are disposable cache. Startup and renderer deployment invalidate successful and in-flight results. A missing payload is a cache miss.
 

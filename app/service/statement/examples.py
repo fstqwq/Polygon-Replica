@@ -6,7 +6,7 @@ from typing import Literal, NotRequired, Protocol, TypedDict
 
 from app.service.execution.model import CAPTURE_COMPLETE, ExecutionPassResult
 from app.service.platform.runtime_blob_store import PayloadFile
-from app.service.problem.runtime_config import ProblemConfigLimits, load_problem_config
+from app.service.problem.runtime_config import ProblemConfigLimits, ProblemMode, load_problem_config
 from app.service.problem.sample_json import SampleJson
 from app.service.problem.test_spec import (
     TESTS_SPEC_REL,
@@ -91,19 +91,13 @@ def _sample_rows(
 def statement_examples_require_verification(
     workspace: Path,
     *,
-    tests_spec_max_bytes: int,
-    statement_sample_max_bytes: int,
-    problem_limits: ProblemConfigLimits,
+    mode: ProblemMode,
+    tests: list[TestSpecEntry],
 ) -> bool:
     """Return whether a statement preview needs execution evidence."""
 
-    mode = load_problem_config(workspace, limits=problem_limits)["mode"]
-    for _index, row in _sample_rows(
-        workspace,
-        tests_spec_max_bytes=tests_spec_max_bytes,
-        statement_sample_max_bytes=statement_sample_max_bytes,
-    ):
-        if row["sample_json"] is not None:
+    for row in tests:
+        if not row["sample"] or row["sample_json"] is not None:
             continue
         sample_input = row["sample_input"]
         sample_output = row["sample_output"]

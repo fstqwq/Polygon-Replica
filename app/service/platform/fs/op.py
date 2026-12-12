@@ -12,15 +12,12 @@ def ensure_dir(path: Path) -> Path:
     return path
 
 
+def ignored_snapshot_name(name: str) -> bool:
+    return is_hidden_workspace_path((name,)) or name == "__pycache__" or name.endswith(".pyc")
+
+
 def _copytree_ignore(_src: str, names: list[str]) -> set[str]:
-    ignored: set[str] = set()
-    for name in names:
-        if is_hidden_workspace_path((name,)):
-            ignored.add(name)
-            continue
-        if name == "__pycache__" or name.endswith(".pyc"):
-            ignored.add(name)
-    return ignored
+    return {name for name in names if ignored_snapshot_name(name)}
 
 
 def copytree(src: Path, dst: Path) -> None:

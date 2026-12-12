@@ -6,7 +6,7 @@ import shutil
 import tempfile
 import uuid
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -23,10 +23,7 @@ from app.service.problem_package.service import (
 )
 from app.service.repository.workspace import WorkspaceService
 from app.service.statement.context import normalize_statement_language
-from app.service.statement.examples import (
-    StatementExamplesProducer,
-    statement_examples_require_verification,
-)
+from app.service.statement.examples import StatementExamplesProducer
 from app.service.statement.html_render import (
     StatementHtmlRenderError,
     StatementHtmlRenderer,
@@ -42,12 +39,10 @@ from app.service.statement.preview_state import (
     StatementPreviewSource,
     StatementPreviewSummary,
 )
-from app.service.statement.render import (
-    render_statement_offline_tree,
-    statement_title_for_language,
-)
-from app.service.statement.signature import statement_sources_signature
+from app.service.statement.render import render_statement_offline_tree
+from app.service.statement.signature import InvalidStatementSource, read_workspace_statement_source
 from app.service.statement.tex_compile import TexCompileService
+from app.service.verification.signature import verification_manifest
 from app.service.verification.workspace_fingerprint import (
     verification_sources_signature,
 )
@@ -119,15 +114,26 @@ class StatementPreviewService:
     ) -> StatementPreviewRow:
         safe_language = self._language(language)
         actor_user_id = int(self._workspaces.user_row(username)["id"])
-        preview_input = self.problem_input(
-            problem,
-            username,
-            source_kind=source_kind,
-            output_kind=output_kind,
-            language=safe_language,
-            native_package_id=native_package_id,
-            html_sample_shading=html_sample_shading,
-        )
+        try:
+            preview_input = self.problem_input(
+                problem,
+                username,
+                source_kind=source_kind,
+                output_kind=output_kind,
+                language=safe_language,
+                native_package_id=native_package_id,
+                html_sample_shading=html_sample_shading,
+            )
+        except InvalidStatementSource as exc:
+            return self._failed_problem_preparation(
+                exc.problem_id,
+                identity="",
+                actor_user_id=actor_user_id,
+                source_kind=source_kind,
+                output_kind=output_kind,
+                language=safe_language,
+                error=str(exc),
+            )
         cached = self._cached_problem(
             preview_input.problem_id,
             actor_user_id=actor_user_id,
@@ -197,11 +203,12 @@ class StatementPreviewService:
                     return row
         except NativePackageOperationBusy:
             raise
-        except RuntimeError as exc:
+        except (InvalidStatementSource, RuntimeError) as exc:
             if prepared_ready:
                 raise
             return self._failed_problem_preparation(
-                preview_input,
+                preview_input.problem_id,
+                identity=preview_input.identity,
                 actor_user_id=actor_user_id,
                 source_kind=source_kind,
                 output_kind=output_kind,
@@ -231,11 +238,17 @@ class StatementPreviewService:
             workspace = Path(ctx["workspace"]["path"])
             problem_id = int(ctx["problem"]["id"])
             with self._workspaces.workspace_lock(workspace):
-                source_identity = self._workspace_source_identity(
+                source = read_workspace_statement_source(
                     workspace,
-                    problem=problem,
                     problem_id=problem_id,
                     language=safe_language,
+                    fallback_title=problem_slug_leaf(problem),
+                    problem_limits=problem_config_limits(self._db.config_values),
+                    tests_spec_max_bytes=self._db.config_values.integer("TEXTAREA_MAX_BYTES"),
+                    statement_sample_max_bytes=self._db.config_values.integer("STATEMENT_SAMPLE_MAX_BYTES"),
+                )
+                source_identity = source.identity(
+                    verification_sources_signature(workspace) if source.requires_verification else ""
                 )
         elif source_kind == "native_package":
             problem_id = int(self._workspaces.problem_row(problem)["id"])
@@ -363,46 +376,40 @@ class StatementPreviewService:
         tests_spec_limit = self._db.config_values.integer("TEXTAREA_MAX_BYTES")
         sample_limit = self._db.config_values.integer("STATEMENT_SAMPLE_MAX_BYTES")
         limits = problem_config_limits(self._db.config_values)
-        snapshot: Path | None = None
-        with self._workspaces.workspace_lock(workspace):
-            title = statement_title_for_language(
-                workspace,
-                language,
-                fallback_title=problem_slug_leaf(problem),
-            )
-            signature = statement_sources_signature(
-                workspace,
-                problem_title=title,
-                tests_spec_max_bytes=tests_spec_limit,
-                statement_sample_max_bytes=sample_limit,
-            )
-            dynamic = statement_examples_require_verification(
-                workspace,
-                tests_spec_max_bytes=tests_spec_limit,
-                statement_sample_max_bytes=sample_limit,
-                problem_limits=limits,
-            )
-            verification_signature = (
-                verification_sources_signature(workspace) if dynamic else ""
-            )
-            status = self._workspaces.read_workspace_status(workspace)
-            snapshot = self._workspaces.create_snapshot(
-                workspace,
-                None,
-                workspace_head=str(status.get("head_commit") or ""),
-                workspace_dirty=bool(status.get("dirty")),
-            )
-        try:
-            verification_id = (
-                self._verification.run_workspace(
+        with ExitStack() as cleanup:
+            with self._workspaces.workspace_lock(workspace):
+                source = read_workspace_statement_source(
+                    workspace,
+                    problem_id=problem_id,
+                    language=language,
+                    fallback_title=problem_slug_leaf(problem),
+                    problem_limits=limits,
+                    tests_spec_max_bytes=tests_spec_limit,
+                    statement_sample_max_bytes=sample_limit,
+                )
+                status = self._workspaces.read_workspace_status(workspace)
+                snapshot = self._workspaces.create_snapshot(
+                    workspace,
+                    None,
+                    workspace_head=status["head_commit"],
+                    workspace_dirty=bool(status["dirty"]),
+                )
+                cleanup.callback(shutil.rmtree, snapshot.parent, ignore_errors=True)
+            verification_id = ""
+            verification_signature = ""
+            if source.requires_verification:
+                manifest = verification_manifest(snapshot)
+                verification_signature = manifest.signature
+                verification_id = self._verification.run_sample_snapshot(
                     problem,
                     username,
-                    sample_only=True,
-                    service_class="foreground",
+                    problem_id=problem_id,
+                    workspace_id=ctx["workspace"]["id"],
+                    workspace_head=status["head_commit"],
+                    workspace_dirty=bool(status["dirty"]),
+                    snapshot=snapshot,
+                    manifest=manifest,
                 )
-                if dynamic
-                else ""
-            )
             bundle = self._examples.produce(
                 snapshot,
                 verification_id=verification_id,
@@ -410,23 +417,12 @@ class StatementPreviewService:
                 statement_sample_max_bytes=sample_limit,
                 problem_limits=limits,
             )
-            source_identity = sha256_hex_json(
-                {
-                    "subject": "problem",
-                    "problem_id": problem_id,
-                    "source": "workspace",
-                    "language": language,
-                    "statement": signature,
-                    "verification_sources": verification_signature,
-                },
-                ensure_ascii=True,
-            )
             render_root = snapshot.parent / "rendered-statement"
             render_statement_offline_tree(
                 snapshot,
                 language,
                 render_root,
-                problem_title=title,
+                problem_title=source.title,
                 examples_bundle=bundle,
                 tests_spec_max_bytes=tests_spec_limit,
                 statement_sample_max_bytes=sample_limit,
@@ -435,11 +431,9 @@ class StatementPreviewService:
             yield PreparedStatementRender(
                 problem_id=problem_id,
                 root=render_root,
-                source_identity=source_identity,
+                source_identity=source.identity(verification_signature),
                 sample_count=len(bundle["context"]["samples"]),
             )
-        finally:
-            shutil.rmtree(snapshot.parent, ignore_errors=True)
 
     @contextmanager
     def _prepare_native_render_tree(
@@ -615,49 +609,6 @@ class StatementPreviewService:
         path = root / name
         return path if self._safe_file(root, path) else None
 
-    def _workspace_source_identity(
-        self,
-        workspace: Path,
-        *,
-        problem: str,
-        problem_id: int,
-        language: str,
-    ) -> str:
-        tests_spec_limit = self._db.config_values.integer("TEXTAREA_MAX_BYTES")
-        sample_limit = self._db.config_values.integer("STATEMENT_SAMPLE_MAX_BYTES")
-        limits = problem_config_limits(self._db.config_values)
-        title = statement_title_for_language(
-            workspace,
-            language,
-            fallback_title=problem_slug_leaf(problem),
-        )
-        statement_signature = statement_sources_signature(
-            workspace,
-            problem_title=title,
-            tests_spec_max_bytes=tests_spec_limit,
-            statement_sample_max_bytes=sample_limit,
-        )
-        dynamic = statement_examples_require_verification(
-            workspace,
-            tests_spec_max_bytes=tests_spec_limit,
-            statement_sample_max_bytes=sample_limit,
-            problem_limits=limits,
-        )
-        verification_signature = (
-            verification_sources_signature(workspace) if dynamic else ""
-        )
-        return sha256_hex_json(
-            {
-                "subject": "problem",
-                "problem_id": problem_id,
-                "source": "workspace",
-                "language": language,
-                "statement": statement_signature,
-                "verification_sources": verification_signature,
-            },
-            ensure_ascii=True,
-        )
-
     def _native_package_for_problem(
         self,
         problem_id: int,
@@ -750,8 +701,9 @@ class StatementPreviewService:
 
     def _failed_problem_preparation(
         self,
-        preview_input: StatementPreviewInput,
+        problem_id: int,
         *,
+        identity: str,
         actor_user_id: int,
         source_kind: StatementPreviewSource,
         output_kind: StatementPreviewOutput,
@@ -759,12 +711,12 @@ class StatementPreviewService:
         error: str,
     ) -> StatementPreviewRow:
         preview_id = self._insert_problem(
-            preview_input.problem_id,
+            problem_id,
             actor_user_id=actor_user_id,
             source_kind=source_kind,
             output_kind=output_kind,
             language=language,
-            identity=preview_input.identity,
+            identity=identity,
         )
         self._store.finish(
             preview_id,

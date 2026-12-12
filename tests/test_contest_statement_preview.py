@@ -1,3 +1,4 @@
+import json
 from unittest.mock import patch
 
 from app.service.sandbox.base import ExecResult, ExecSpec
@@ -100,6 +101,23 @@ class TestContestStatementPreview(ContestActionBase):
             self.assertIn("../../problems/" + row["source_folder"] + "/statements/english/", document)
             self.assertIn("Problem " + row["idx"], compiled_sources[row["source_folder"]])
         self.assertNotIn("<#", document)
+
+        config = workspace / "config/problem.json"
+        problem = json.loads(config.read_text(encoding="utf-8"))
+        for key, value, expected in (
+            ("time_limit_ms", 1500, "1.5 seconds"),
+            ("memory_limit_mb", 384, "384 megabytes"),
+        ):
+            with self.subTest(setting=key):
+                problem[key] = value
+                config.write_text(json.dumps(problem), encoding="utf-8")
+                with patch.object(runtime.tex_sandbox_backend, "run", side_effect=compile_pdf):
+                    changed = runtime.contest_statement_preview_service.build_pdf(
+                        contest_id, contest_slug=slug, user_id=owner_id, username="alice",
+                        source_kind="workspace", language="english",
+                    )
+                self.assertEqual(changed["status"], "ok", changed["summary"])
+                self.assertIn(expected, compiled_sources[results[1]["source_folder"]])
 
         runtime.contest_service.set_properties(contest_id, owner_id, {"shadeSamples": False})
         with patch.object(runtime.tex_sandbox_backend, "run", side_effect=compile_pdf):

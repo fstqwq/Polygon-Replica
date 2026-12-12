@@ -18,16 +18,13 @@ from app.service.statement.constant import (
 )
 from app.service.statement.context import pick_statement_language, statement_languages
 from app.service.statement.ftl.renderer import render_ftl_template
-from app.service.statement.examples import (
-    StatementExamplesBundle,
-    statement_examples_require_verification,
-)
+from app.service.statement.examples import StatementExamplesBundle
 from app.service.statement.render import (
     render_statement_main,
     render_statement_offline_tree,
     seed_statement_sources,
 )
-from app.service.statement.signature import statement_sources_signature
+from app.service.statement.signature import WorkspaceStatementSource, read_workspace_statement_source
 from app.service.verification.signature import (
     verification_fingerprint,
     verification_manifest,
@@ -725,6 +722,17 @@ class TestPreviewUnit(unittest.TestCase):
                 sample_max_bytes=sample_limit,
             )
 
+    def _statement_source(self) -> WorkspaceStatementSource:
+        return read_workspace_statement_source(
+            self.workspace,
+            problem_id=1,
+            language="english",
+            fallback_title="T",
+            problem_limits=_PROBLEM_LIMITS,
+            tests_spec_max_bytes=_TESTS_SPEC_MAX_BYTES,
+            statement_sample_max_bytes=_STATEMENT_SAMPLE_MAX_BYTES,
+        )
+
     def test_statement_examples_request_only_required_verification(self) -> None:
         (self.workspace / "tests/manual/001.in").write_text("base input\n", encoding="utf-8")
         for mode, kind, overrides, required in (
@@ -756,33 +764,7 @@ class TestPreviewUnit(unittest.TestCase):
                     ),
                     encoding="utf-8",
                 )
-                self.assertEqual(
-                    statement_examples_require_verification(
-                        self.workspace,
-                        tests_spec_max_bytes=_TESTS_SPEC_MAX_BYTES,
-                        statement_sample_max_bytes=_STATEMENT_SAMPLE_MAX_BYTES,
-                        problem_limits=_PROBLEM_LIMITS,
-                    ),
-                    required,
-                )
-
-    def test_statement_examples_reject_invalid_test_kind(self) -> None:
-        pass_fail_config = default_problem_config(limits=_PROBLEM_LIMITS)
-        (self.workspace / "config/problem.json").write_text(
-            dumps_problem_config(pass_fail_config, limits=_PROBLEM_LIMITS),
-            encoding="utf-8",
-        )
-        (self.workspace / "tests/spec.json").write_text(
-            '{"version":2,"tests":[{"id":"001","kind":"generator","sample":true}]}',
-            encoding="utf-8",
-        )
-        with self.assertRaisesRegex(RuntimeError, "invalid tests/spec.json"):
-            statement_examples_require_verification(
-                self.workspace,
-                tests_spec_max_bytes=_TESTS_SPEC_MAX_BYTES,
-                statement_sample_max_bytes=_STATEMENT_SAMPLE_MAX_BYTES,
-                problem_limits=_PROBLEM_LIMITS,
-            )
+                self.assertEqual(self._statement_source().requires_verification, required)
 
     def test_verification_manifest_tracks_content_but_not_mtime(self) -> None:
         build = self.workspace / "config/build.json"
@@ -812,6 +794,18 @@ class TestPreviewUnit(unittest.TestCase):
         self.assertEqual(manifest_signature, verification_manifest(self.workspace).signature)
         self.assertEqual(fingerprint, verification_fingerprint(self.workspace))
 
+    def test_verification_identity_matches_snapshot_when_local_tools_leave_files(self) -> None:
+        manifest = verification_manifest(self.workspace)
+        fingerprint = verification_fingerprint(self.workspace)
+        root = self.workspace / "solutions"
+        cache = root / "__pycache__"
+        cache.mkdir()
+        (cache / "local").write_bytes(b"local cache")
+        (root / ".metadata").write_bytes(b"local metadata")
+        (root / "main.pyc").write_bytes(b"local bytecode")
+        self.assertEqual(verification_manifest(self.workspace), manifest)
+        self.assertEqual(verification_fingerprint(self.workspace), fingerprint)
+
     def test_statement_signature_tracks_generator_sample_payload(self) -> None:
         payload = self.workspace / "tests/generator/901.in"
         payload.write_text("first\n", encoding="utf-8")
@@ -830,22 +824,9 @@ class TestPreviewUnit(unittest.TestCase):
             ),
             encoding="utf-8",
         )
-        before = statement_sources_signature(
-            self.workspace,
-            problem_title="T",
-            tests_spec_max_bytes=_TESTS_SPEC_MAX_BYTES,
-            statement_sample_max_bytes=_STATEMENT_SAMPLE_MAX_BYTES,
-        )
+        before = self._statement_source().signature
         payload.write_text("second\n", encoding="utf-8")
-        self.assertNotEqual(
-            before,
-            statement_sources_signature(
-                self.workspace,
-                problem_title="T",
-                tests_spec_max_bytes=_TESTS_SPEC_MAX_BYTES,
-                statement_sample_max_bytes=_STATEMENT_SAMPLE_MAX_BYTES,
-            ),
-        )
+        self.assertNotEqual(before, self._statement_source().signature)
 
     def test_ftl_renderer_strips_standalone_directive_lines(self) -> None:
         rendered = render_ftl_template(

@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, NotRequired, TypedDict
 
+from app.service.platform.fs.op import ignored_snapshot_name
 from app.service.platform.hashing import quick_fp_digest, sha256_file
 from app.service.platform.runtime_blob_store import PayloadFile
 
@@ -124,6 +125,8 @@ def _verification_source_entries(workspace: Path) -> list[_VerificationSourceEnt
                 continue
             safe_dirs: list[str] = []
             for name in dirnames:
+                if ignored_snapshot_name(name):
+                    continue
                 child = dir_root / name
                 try:
                     if child.is_symlink() or (not child.exists()) or (not child.is_dir()):
@@ -133,6 +136,8 @@ def _verification_source_entries(workspace: Path) -> list[_VerificationSourceEnt
                 safe_dirs.append(name)
             dirnames[:] = sorted(safe_dirs)
             for name in sorted(filenames):
+                if ignored_snapshot_name(name):
+                    continue
                 path = dir_root / name
                 try:
                     if path.is_symlink() or (not path.exists()) or (not path.is_file()):

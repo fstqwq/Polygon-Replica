@@ -1,8 +1,10 @@
+from dataclasses import dataclass
 from pathlib import Path
 from typing import NotRequired, TypedDict
 
-from app.service.platform.hashing import quick_fp_digest, sha256_hex_bytes
-from app.service.problem.test_spec import TESTS_SPEC_REL, load_tests_spec, payload_rel_path_for_test
+from app.service.platform.hashing import quick_fp_digest, sha256_file, sha256_hex_json
+from app.service.problem.runtime_config import ProblemConfigLimits, load_problem_config
+from app.service.problem.test_spec import TESTS_SPEC_REL, TestSpecEntry, load_tests_spec, payload_rel_path_for_test
 from app.service.statement.constant import (
     STATEMENT_ASSETS_DIR,
     STATEMENT_DIR,
@@ -13,6 +15,73 @@ from app.service.statement.constant import (
     STATEMENT_SECTIONS_DIR,
     is_canonical_statement_section_entry,
 )
+from app.service.statement.examples import statement_examples_require_verification
+from app.service.statement.render import statement_title_for_language
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceStatementSource:
+    problem_id: int
+    language: str
+    title: str
+    signature: str
+    requires_verification: bool
+
+    def identity(self, verification_signature: str) -> str:
+        return sha256_hex_json(
+            {
+                "subject": "problem",
+                "problem_id": self.problem_id,
+                "source": "workspace",
+                "language": self.language,
+                "statement": self.signature,
+                "verification_sources": verification_signature,
+            },
+            ensure_ascii=True,
+        )
+
+
+class InvalidStatementSource(ValueError):
+    def __init__(self, problem_id: int, error: ValueError) -> None:
+        super().__init__(str(error))
+        self.problem_id = problem_id
+
+
+def read_workspace_statement_source(
+    workspace: Path,
+    *,
+    problem_id: int,
+    language: str,
+    fallback_title: str,
+    problem_limits: ProblemConfigLimits,
+    tests_spec_max_bytes: int,
+    statement_sample_max_bytes: int,
+) -> WorkspaceStatementSource:
+    """Read the same locked source for cache lookup and snapshot preparation."""
+    try:
+        config = load_problem_config(workspace, limits=problem_limits)
+        tests = load_tests_spec(
+            workspace / TESTS_SPEC_REL,
+            document_max_bytes=tests_spec_max_bytes,
+            sample_max_bytes=statement_sample_max_bytes,
+        )
+        title = statement_title_for_language(workspace, language, fallback_title)
+    except ValueError as exc:
+        raise InvalidStatementSource(problem_id, exc) from exc
+    return WorkspaceStatementSource(
+        problem_id=problem_id,
+        language=language,
+        title=title,
+        signature=sha256_hex_json({
+            "config": config,
+            "title": title,
+            "tests": tests,
+            "files": _statement_files_signature(workspace, tests),
+        }),
+        requires_verification=statement_examples_require_verification(
+            workspace, mode=config["mode"], tests=tests,
+        ),
+    )
 
 
 class _StatementSourceEntry(TypedDict):
@@ -41,13 +110,7 @@ def _safe_workspace_regular_file(workspace: Path, rel: Path) -> Path | None:
     return candidate
 
 
-def statement_sources_signature(
-    workspace: Path,
-    problem_title: str | None = None,
-    *,
-    tests_spec_max_bytes: int,
-    statement_sample_max_bytes: int,
-) -> str:
+def _statement_files_signature(workspace: Path, tests: list[TestSpecEntry]) -> str:
     """Stable signature of statement sources (excluding derived statement/main.tex)."""
     statement_root = workspace / STATEMENT_DIR
     entries: list[_StatementSourceEntry] = [
@@ -119,30 +182,8 @@ def statement_sources_signature(
         except OSError:
             entries.append({"kind": "statement-file", "path": rel, "state": "unreadable"})
 
-    # Include sample source-of-truth so tests/sample changes mark statement preview stale.
-    tests_spec_rel = TESTS_SPEC_REL.as_posix()
-    tests_spec_path = _safe_workspace_regular_file(workspace, TESTS_SPEC_REL)
-    if tests_spec_path is None:
-        entries.append({"kind": "tests-spec", "path": tests_spec_rel, "state": "missing"})
-    else:
-        try:
-            stat_obj = tests_spec_path.stat()
-            mtime_ns = int(getattr(stat_obj, "st_mtime_ns", int(float(stat_obj.st_mtime) * 1_000_000_000)))
-            entries.append({"kind": "tests-spec", "path": tests_spec_rel, "state": "ok", "size": int(stat_obj.st_size), "mtime_ns": mtime_ns})
-        except OSError:
-            entries.append({"kind": "tests-spec", "path": tests_spec_rel, "state": "unreadable"})
-
-    spec_path = workspace / TESTS_SPEC_REL
-    try:
-        spec_rows = load_tests_spec(
-            spec_path,
-            document_max_bytes=tests_spec_max_bytes,
-            sample_max_bytes=statement_sample_max_bytes,
-        )
-    except Exception as exc:
-        raise RuntimeError(f"invalid tests/spec.json: {exc}") from exc
     sample_related_files: list[Path] = []
-    for row in spec_rows:
+    for row in tests:
         if not row["sample"]:
             continue
         test_id = row["id"]
@@ -167,7 +208,7 @@ def statement_sources_signature(
             mtime_ns = int(getattr(stat_obj, "st_mtime_ns", int(float(stat_obj.st_mtime) * 1_000_000_000)))
             digest = ""
             try:
-                digest = sha256_hex_bytes(path.read_bytes())
+                digest = sha256_file(path)
             except OSError:
                 digest = ""
             entries.append(
@@ -183,6 +224,4 @@ def statement_sources_signature(
         except OSError:
             entries.append({"kind": "sample-file", "path": rel, "state": "unreadable"})
 
-    if problem_title is not None:
-        entries.append({"kind": "problem-title", "value": str(problem_title or "").strip()})
     return quick_fp_digest(entries, schema="statement-signature")
