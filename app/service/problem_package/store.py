@@ -59,6 +59,7 @@ class NativePackageTestExecutionRow(TypedDict):
     final_status: str
     result_json: str
     input_ref: str
+    answer_ref: str
 
 
 def _materialization(row: Row) -> MaterializationRow:
@@ -464,37 +465,6 @@ class ProblemPackageStore:
 
         return self.db.write_transaction(transaction)
 
-    def artifact_ref(self, verification_id: str, test_id: str, key: str) -> str:
-        if key not in {"input_ref", "answer_ref"}:
-            raise ValueError("invalid verification artifact key")
-        role = "generated-input" if key == "input_ref" else "accepted-answer"
-        row = self.db.fetch_one(
-            """
-            SELECT artifact.artifact_ref
-            FROM verification_tests_meta metadata
-            JOIN verification_task_artifacts artifact
-              ON artifact.verification_id=metadata.verification_id
-             AND artifact.test_name=metadata.test_name
-             AND artifact.role=?
-            WHERE metadata.verification_id=? AND metadata.source_id=?
-            ORDER BY metadata.ordinal,artifact.task_id
-            LIMIT 1
-            """,
-            [role, verification_id, test_id],
-        )
-        if row is None:
-            row = self.db.fetch_one(
-                """
-                SELECT artifact_ref
-                FROM verification_task_artifacts
-                WHERE verification_id=? AND test_name=? AND role=?
-                ORDER BY task_id
-                LIMIT 1
-                """,
-                [verification_id, f"{test_id}.in", role],
-            )
-        return "" if row is None else str(row["artifact_ref"] or "")
-
     def test_execution_rows(
         self,
         verification_id: str,
@@ -503,7 +473,8 @@ class ProblemPackageStore:
             """
             SELECT metadata.source_id,metadata.test_name,metadata.ordinal,
                    task.final_status,task.result_json,
-                   COALESCE(artifact.artifact_ref,'') AS input_ref
+                   COALESCE(artifact.artifact_ref,'') AS input_ref,
+                   COALESCE(answer.artifact_ref,'') AS answer_ref
             FROM verification_tests_meta metadata
             JOIN verification_tasks task
               ON task.verification_id=metadata.verification_id
@@ -514,6 +485,16 @@ class ProblemPackageStore:
              AND artifact.task_id=task.id
              AND artifact.pass_number=0
              AND artifact.role='generated-input'
+            LEFT JOIN verification_tasks solution
+              ON solution.verification_id=task.verification_id
+             AND solution.predecessor_task_id=task.id
+             AND solution.task_kind='main-correct'
+             AND solution.test_name=task.test_name
+            LEFT JOIN verification_task_artifacts answer
+              ON answer.verification_id=solution.verification_id
+             AND answer.task_id=solution.id
+             AND answer.pass_number=0
+             AND answer.role='accepted-answer'
             WHERE metadata.verification_id=?
             ORDER BY metadata.ordinal,task.id
             """,
@@ -527,6 +508,7 @@ class ProblemPackageStore:
                 "final_status": str(row["final_status"]),
                 "result_json": str(row["result_json"]),
                 "input_ref": str(row["input_ref"]),
+                "answer_ref": str(row["answer_ref"]),
             }
             for row in rows
         ]

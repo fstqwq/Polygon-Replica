@@ -55,7 +55,6 @@ from app.service.problem_package.layout import (
 )
 from app.service.problem_package.store import (
     MaterializationRow,
-    NativePackageTestExecutionRow,
     ProblemPackageStore,
     PublishedProblem,
 )
@@ -109,9 +108,9 @@ class PublishedRevision:
 
 @dataclass(frozen=True)
 class VerificationTestOwner:
-    source_id: str
     test_name: str
-    input_ref: str
+    input_payload: PayloadFile | None
+    answer_payload: PayloadFile | None
 
 
 @dataclass(frozen=True)
@@ -799,10 +798,6 @@ class ProblemPackageService:
                 destination = destination_parent / filename
                 shutil.copy2(item, destination)
 
-    def _verification_payload(self, verification_id: str, test_id: str, key: str) -> PayloadFile | None:
-        ref = self.store.artifact_ref(verification_id, test_id, key)
-        return None if not ref else self._artifact_file_resolver(ref)
-
     def _verification_test_owners(
         self,
         verification_id: str,
@@ -820,7 +815,7 @@ class ProblemPackageService:
         if actual != expected:
             raise ValueError("verification generated test results are incomplete")
 
-        owner_by_input_ref: dict[str, NativePackageTestExecutionRow] = {}
+        owner_by_input_ref: dict[str, VerificationTestOwner] = {}
         for row in rows:
             if row["final_status"] != "done" or not row["input_ref"]:
                 raise ValueError(
@@ -842,21 +837,23 @@ class ProblemPackageService:
                     "verification generated input has multiple owners: "
                     f"{row['test_name']}"
                 )
-            owner_by_input_ref[row["input_ref"]] = row
+            owner_by_input_ref[row["input_ref"]] = VerificationTestOwner(
+                test_name=row["test_name"],
+                input_payload=self._artifact_file_resolver(row["input_ref"]),
+                answer_payload=(
+                    self._artifact_file_resolver(row["answer_ref"])
+                    if row["answer_ref"] else None
+                ),
+            )
 
         by_source_id: dict[str, VerificationTestOwner] = {}
         for row in rows:
-            owner_row = owner_by_input_ref.get(row["input_ref"])
-            if owner_row is None:
+            owner = owner_by_input_ref.get(row["input_ref"])
+            if owner is None:
                 raise ValueError(
                     "verification generated input owner is missing: "
                     f"{row['test_name']}"
                 )
-            owner = VerificationTestOwner(
-                source_id=owner_row["source_id"],
-                test_name=owner_row["test_name"],
-                input_ref=owner_row["input_ref"],
-            )
             by_source_id[row["source_id"]] = owner
         return by_source_id
 
@@ -875,7 +872,6 @@ class ProblemPackageService:
         self,
         *,
         package_root: Path,
-        verification_id: str,
         mode: str,
         source_tree: ProblemSourceTree,
         test_owners: dict[str, VerificationTestOwner],
@@ -893,7 +889,7 @@ class ProblemPackageService:
                 raise ValueError(f"verification test owner is missing: {test_id}")
             test_root = package_root / TEST_DATA_DIR / "tests" / test_id
             input_path = test_root / "input"
-            payload = self._artifact_file_resolver(owner.input_ref)
+            payload = owner.input_payload
             if payload is None:
                 raise ValueError(f"verification input is missing: {test_id}")
             self._write_payload(payload.path, input_path)
@@ -904,11 +900,7 @@ class ProblemPackageService:
                 "input": describe_file(input_path, root=package_root),
             }
             answer_path: Path | None = None
-            answer_payload = self._verification_payload(
-                verification_id,
-                owner.source_id,
-                "answer_ref",
-            )
+            answer_payload = owner.answer_payload
             if answer_payload is not None:
                 answer_path = test_root / "answer"
                 self._write_payload(answer_payload.path, answer_path)
@@ -1039,7 +1031,6 @@ class ProblemPackageService:
             )
             tests = self._materialize_tests(
                 package_root=package_root,
-                verification_id=verification_id,
                 mode=mode,
                 source_tree=source_tree,
                 test_owners=test_owners,
@@ -1228,16 +1219,10 @@ class ProblemPackageService:
             owner = owners.get(test_id)
             if owner is None:
                 return f"test {test_id} has no full Verification evidence"
-            input_payload = self._artifact_file_resolver(owner.input_ref)
-            if not self._payload_matches_descriptor(input_payload, test["input"]):
+            if not self._payload_matches_descriptor(owner.input_payload, test["input"]):
                 return f"test {test_id} input differs from the existing Package"
-            answer_payload = self._verification_payload(
-                verification_id,
-                owner.source_id,
-                "answer_ref",
-            )
             if not self._payload_matches_descriptor(
-                answer_payload,
+                owner.answer_payload,
                 test.get("answer"),
             ):
                 return f"test {test_id} answer differs from the existing Package"

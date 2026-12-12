@@ -333,18 +333,18 @@ def _existing_current_package_href(
             "native_package_file",
             native_package_id=native_package["id"],
         )
-    packages = runtime().export_service.materialization_packages(
-        problem_id,
-        [native_package["id"]],
+    cached = runtime().export_service.cached_external_package(
+        problem_id=problem_id,
+        native_package_id=native_package["id"],
+        package_format=package_format,
     )
-    for package in packages:
-        if package["export_type"] == package_format:
-            return href(
-                "export_file",
-                export_id=package["export_id"],
-                filename=package["filename"],
-            )
-    return ""
+    if cached is None:
+        return ""
+    return href(
+        "export_file",
+        export_id=cached.export_id,
+        filename=cached.filename,
+    )
 
 
 def _start_current_package(

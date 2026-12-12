@@ -459,13 +459,11 @@ class ExportService:
         )
         work = parent / "work"
         package_root = work / self._archive_slug(problem_row["slug"])
-        source = work / "_source"
+        source = workspace
         try:
             package_root.mkdir(parents=True)
-            if source_commit is None:
-                source.mkdir(parents=True)
-                self._copy_workspace_tree(workspace, source, root=workspace)
-            else:
+            if source_commit is not None:
+                source = work / "_source"
                 extract_git_archive(workspace, source_commit, source, timeout=120)
                 remove_symlinks(source)
             self._copy_workspace_tree(source, package_root, root=source)

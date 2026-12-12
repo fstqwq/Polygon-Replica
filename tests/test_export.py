@@ -1,3 +1,4 @@
+import io
 import json
 import shutil
 import tempfile
@@ -9,6 +10,7 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 
 import yaml
+from fastapi.testclient import TestClient
 
 from app.impl.run_export.export import _revision_rows
 from app.impl.runtime.dependency import bind_application
@@ -544,28 +546,38 @@ class TestPublishedRevisionExport(E2ETestBase):
         )
         self.assertEqual(int(rows["c"]), 2)
 
-    def test_cached_external_package_discards_a_corrupt_archive(self) -> None:
-        problem_id, _commit, verified = self._native_package()
-        with patch.object(
-            runtime.tex_compile_service, "sandbox", PdfSandbox(),
-        ):
-            export_id, archive_path, _warning = runtime.export_service.create_export(
-                self.problem,
-                "domjudge",
-                native_package_id=verified["id"],
-            )
+    def test_package_create_rebuilds_a_corrupt_external_archive(self) -> None:
+        _problem_id, _commit, verified = self._native_package()
+        _export_id, archive_path, _warning = runtime.export_service.create_export(
+            self.problem,
+            "nowcoder",
+            native_package_id=verified["id"],
+        )
         archive_path.write_bytes(b"corrupt external package")
 
-        cached = runtime.export_service.cached_external_package(
-            problem_id=problem_id,
-            native_package_id=verified["id"],
-            package_format="domjudge",
-        )
+        actor = runtime.workspace_service.known_user(self.user)
+        token = runtime.auth_service.create_session_for_user(actor["id"])
+        headers = {
+            "cookie": f"{runtime.config_values.AUTH_COOKIE_NAME}={token}",
+            "origin": "https://testserver",
+        }
+        page = f"/problems/{self.problem}/export"
+        form = {"format": "nowcoder"}
+        with TestClient(
+            app, base_url="https://testserver", headers=headers, follow_redirects=False,
+        ) as client:
+            with blocked_export_queue():
+                queued = client.post(f"{page}/create", data=form)
+                self.assertEqual(queued.status_code, 303)
+                self.assertEqual(queued.headers["location"], page)
 
-        self.assertIsNone(cached)
-        self.assertIsNone(
-            db_fetch_one("SELECT id FROM exports WHERE id=?", [export_id])
-        )
+            ready = client.post(f"{page}/create", data=form)
+            self.assertEqual(ready.status_code, 303)
+            download = client.get(ready.headers["location"])
+            self.assertEqual(download.status_code, 200)
+            with zipfile.ZipFile(io.BytesIO(download.content)) as archive:
+                self.assertEqual(archive.read("1.in"), b"1\n")
+                self.assertEqual(archive.read("1.ans"), b"2\n")
 
     def test_qoj_adapter_publishes_a_root_test_data_archive(self) -> None:
         _problem_id, _commit, verified = self._native_package()
@@ -679,12 +691,14 @@ class TestPublishedRevisionExport(E2ETestBase):
     def test_full_verification_certifies_existing_package_and_keeps_cached_export(
         self,
     ) -> None:
-        _workspace, problem_id, _commit = self._publish_problem()
+        test_ids = ("101", "102")
+        _workspace, problem_id, _commit = self._publish_problem(test_ids=test_ids)
         revision = runtime.problem_package_service.published_revision(problem_id)
         native_package = runtime.problem_package_service.ensure_native_package(
             revision,
             verification_builder(
                 problem_id,
+                test_ids=test_ids,
                 verification_kind="package",
             ),
         )
@@ -698,9 +712,12 @@ class TestPublishedRevisionExport(E2ETestBase):
                     native_package_id=native_package["id"],
                 )
             )
+        # The other copy of the identical input owns the full verification answer.
         certified = runtime.problem_package_service.ensure_native_package(
             revision,
-            verification_builder(problem_id),
+            verification_builder(
+                problem_id, test_ids=test_ids, pre_skipped_ordinals=frozenset({1}),
+            ),
         )
 
         self.assertEqual(certified["id"], native_package["id"])
