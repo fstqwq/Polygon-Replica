@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import TypedDict
 
 from app.service.access.query import AccessQuery
-from app.service.access.model import ProblemAccessContext
 from app.service.contest.property import SHADE_SAMPLES_PROPERTY
 from app.service.contest.service import ContestProblem, ContestService
 from app.service.contest.snapshot import ContestSourceSnapshotService
@@ -31,6 +30,10 @@ from app.service.statement.transient_preview import (
     PreparedStatementRender,
     StatementPreviewService,
 )
+
+
+class ContestStatementReadDenied(PermissionError):
+    """The actor cannot read every problem in the current contest roster."""
 
 
 class ContestStatementPreviewLinkGroup(TypedDict):
@@ -65,6 +68,21 @@ class ContestStatementPreviewService:
         self._statements = statement_service
         self._snapshots = snapshot_service
 
+    def readable_roster(self, contest_id: int, user_id: int) -> list[ContestProblem]:
+        """Authorize all roster members before using their statement sources."""
+        rows = self._contests.contest_problems(contest_id)
+        access = self._access.problem_contexts(
+            [row["problem_id"] for row in rows], user_id,
+        )
+        blocked = [
+            row["problem_slug"] for row in rows if not access[row["problem_id"]]["can_read"]
+        ]
+        if blocked:
+            raise ContestStatementReadDenied(
+                "problem read access required: " + ", ".join(blocked)
+            )
+        return rows
+
     def link_groups(
         self,
         contest_id: int,
@@ -72,37 +90,24 @@ class ContestStatementPreviewService:
         user_id: int,
         username: str,
     ) -> list[ContestStatementPreviewLinkGroup]:
-        rows = self._contests.contest_problems(contest_id)
+        try:
+            rows = self.readable_roster(contest_id, user_id)
+        except ContestStatementReadDenied:
+            return []
         if not rows:
             return []
-        problem_ids = [row["problem_id"] for row in rows]
-        access = self._access.problem_contexts(problem_ids, user_id)
-        workspace_languages = self._workspace_language_sets(
-            rows,
-            access=access,
-            user_id=user_id,
-            username=username,
-        )
-        package_languages = self._package_language_sets(rows, access=access)
         groups: list[ContestStatementPreviewLinkGroup] = []
-        workspace_intersection = self._intersection(workspace_languages)
-        if workspace_intersection:
-            groups.append(
-                {
-                    "source": "workspace",
-                    "label": "Workspace",
-                    "languages": workspace_intersection,
-                }
+        sources: tuple[StatementPreviewSource, ...] = ("workspace", "native_package")
+        for source in sources:
+            languages = self._source_languages(
+                rows, user_id=user_id, username=username, source_kind=source,
             )
-        package_intersection = self._intersection(package_languages)
-        if package_intersection:
-            groups.append(
-                {
-                    "source": "native_package",
-                    "label": "Packages",
-                    "languages": package_intersection,
-                }
-            )
+            if languages:
+                groups.append({
+                    "source": source,
+                    "label": "Workspace" if source == "workspace" else "Packages",
+                    "languages": sorted(languages),
+                })
         return groups
 
     def build_html(
@@ -114,39 +119,19 @@ class ContestStatementPreviewService:
         source_kind: StatementPreviewSource,
         language: str,
     ) -> StatementPreviewRow:
-        groups = self.link_groups(
-            contest_id,
-            user_id=user_id,
-            username=username,
-        )
-        available = {
-            item["source"]: set(item["languages"])
-            for item in groups
-        }
-        if language not in available.get(source_kind, set()):
+        rows = self.readable_roster(contest_id, user_id)
+        if language not in self._source_languages(
+            rows, user_id=user_id, username=username, source_kind=source_kind,
+        ):
             raise ValueError(
                 f"{language} is not available for every accessible Contest problem"
             )
-        rows = self._contests.contest_problems(contest_id)
-        access = self._access.problem_contexts(
-            [row["problem_id"] for row in rows],
-            user_id,
-        )
 
         shade_samples = self._contests.properties_map(contest_id).get(
             SHADE_SAMPLES_PROPERTY, "true",
         ) == "true"
 
         def build(row: ContestProblem) -> ContestStatementPreviewItem:
-            problem_access = access[row["problem_id"]]
-            if not problem_access["can_read"]:
-                return self._item(
-                    row,
-                    error=str(
-                        problem_access["read_block_reason"]
-                        or "problem read access required"
-                    ),
-                )
             try:
                 preview = self._problem_previews.build_problem(
                     row["problem_slug"],
@@ -239,11 +224,8 @@ class ContestStatementPreviewService:
         language: str,
         native_package_ids: Mapping[int, str] | None = None,
     ) -> StatementPreviewRow:
-        rows = self._contests.contest_problems(contest_id)
-        pinned_packages = {
-            int(problem_id): str(native_package_id)
-            for problem_id, native_package_id in (native_package_ids or {}).items()
-        }
+        rows = self.readable_roster(contest_id, user_id)
+        pinned_packages = dict(native_package_ids or {})
         if pinned_packages:
             if source_kind != "native_package":
                 raise ValueError("pinned Native Packages require the package source")
@@ -260,37 +242,16 @@ class ContestStatementPreviewService:
                 raise ValueError(
                     f"{language} is not available for every Contest problem"
                 )
-        else:
-            groups = self.link_groups(
-                contest_id,
-                user_id=user_id,
-                username=username,
+        elif language not in self._source_languages(
+            rows, user_id=user_id, username=username, source_kind=source_kind,
+        ):
+            raise ValueError(
+                f"{language} is not available for every accessible Contest problem"
             )
-            available = {
-                item["source"]: set(item["languages"])
-                for item in groups
-            }
-            if language not in available.get(source_kind, set()):
-                raise ValueError(
-                    f"{language} is not available for every accessible Contest problem"
-                )
-        access = self._access.problem_contexts(
-            [row["problem_id"] for row in rows],
-            user_id,
-        )
 
         contest = self._contests.contest_context(contest_slug)
         if contest is None or contest["id"] != contest_id:
             raise ValueError("contest not found")
-        for row in rows:
-            problem_access = access[row["problem_id"]]
-            if not problem_access["can_read"]:
-                raise PermissionError(
-                    str(
-                        problem_access["read_block_reason"]
-                        or "problem read access required"
-                    )
-                )
         preview_inputs = [
             self._problem_previews.problem_input(
                 row["problem_slug"],
@@ -453,68 +414,40 @@ class ContestStatementPreviewService:
             return []
         return row["summary"].get("items", [])
 
-    def _workspace_language_sets(
+    def _source_languages(
         self,
         rows: list[ContestProblem],
         *,
-        access: Mapping[int, ProblemAccessContext],
+        source_kind: StatementPreviewSource,
         user_id: int,
         username: str,
-    ) -> list[set[str]]:
-        eligible = [row for row in rows if access[row["problem_id"]]["can_read"]]
-        states = self._workspaces.workspace_rows(
-            [row["problem_id"] for row in eligible],
-            user_id,
-        )
+    ) -> set[str]:
+        if not rows:
+            return set()
+        problem_ids = [row["problem_id"] for row in rows]
+        if source_kind == "native_package":
+            readiness = self._packages.published_readiness_many(problem_ids)
+            if any(readiness[pid]["status"] != "ready" for pid in problem_ids):
+                return set()
+            return set.intersection(*(
+                set(self._packages.statement_languages(readiness[pid]["native_package_id"]))
+                for pid in problem_ids
+            ))
+        states = self._workspaces.workspace_rows(problem_ids, user_id)
         result: list[set[str]] = []
         for row in rows:
-            if not access[row["problem_id"]]["can_read"]:
-                result.append(set())
-                continue
             state = states.get(row["problem_id"])
             if state is None:
-                result.append(set())
-                continue
+                return set()
             try:
-                workspace = Path(str(state["path"])).resolve()
+                workspace = Path(state["path"]).resolve()
                 expected = self._storage.workspace(username, row["problem_slug"])
             except (OSError, ValueError):
-                result.append(set())
-                continue
+                return set()
             if workspace != expected or not workspace.is_dir() or not (workspace / ".git").is_dir():
-                result.append(set())
-                continue
+                return set()
             result.append(set(statement_languages(workspace)))
-        return result
-
-    def _package_language_sets(
-        self,
-        rows: list[ContestProblem],
-        *,
-        access: Mapping[int, ProblemAccessContext],
-    ) -> list[set[str]]:
-        eligible = [row for row in rows if access[row["problem_id"]]["can_read"]]
-        readiness = self._packages.published_readiness_many(
-            [row["problem_id"] for row in eligible]
-        )
-        result: list[set[str]] = []
-        for row in rows:
-            if not access[row["problem_id"]]["can_read"]:
-                result.append(set())
-                continue
-            package_id = readiness[row["problem_id"]]["native_package_id"]
-            result.append(
-                set(self._packages.statement_languages(package_id))
-                if readiness[row["problem_id"]]["status"] == "ready" and package_id
-                else set()
-            )
-        return result
-
-    @staticmethod
-    def _intersection(values: list[set[str]]) -> list[str]:
-        if not values:
-            return []
-        return sorted(set.intersection(*values))
+        return set.intersection(*result)
 
     @staticmethod
     def _item(

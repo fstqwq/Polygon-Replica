@@ -10,8 +10,9 @@ from fastapi.responses import FileResponse, PlainTextResponse
 
 from app.impl.auth.session import require_session_user
 from app.impl.auth.shared import redirect_response, template_response
-from app.impl.contest.shared import ContestPageContext, _contest_ctx
+from app.impl.contest.shared import _contest_ctx
 from app.impl.runtime.dependency import runtime
+from app.service.contest.statement_preview import ContestStatementReadDenied
 from app.service.statement.html_render import (
     RESOURCE_PLACEHOLDER,
     number_statement_fragment,
@@ -41,26 +42,6 @@ def _language(contest_id: int, value: str) -> str:
     if not language:
         raise HTTPException(status_code=400, detail="statement language is required")
     return language
-
-
-def _require_roster_problem_read(ctx: ContestPageContext) -> None:
-    contest = ctx["contest"]
-    user = ctx["user"]
-    rows = runtime().contest_service.contest_problems(int(contest["id"]))
-    access = runtime().access_query.problem_contexts(
-        [int(row["problem_id"]) for row in rows],
-        int(user["id"]),
-    )
-    blocked = [
-        str(row["problem_slug"])
-        for row in rows
-        if not access[int(row["problem_id"])]["can_read"]
-    ]
-    if blocked:
-        raise HTTPException(
-            status_code=403,
-            detail="problem read access required: " + ", ".join(blocked),
-        )
 
 
 def _review_items(
@@ -129,24 +110,25 @@ def contest_statement_review_page(
     language: str = "",
 ):
     ctx = _contest_ctx(contest, user, "overview", request=request)
-    _require_roster_problem_read(ctx)
-    contest_id = int(ctx["contest"]["id"])
+    contest_id = ctx["contest"]["id"]
     source_kind = _source(source)
     safe_language = _language(contest_id, language)
-    localized_properties = runtime().contest_service.localized_properties_map(
-        contest_id,
-        safe_language,
-    )
     try:
         preview = runtime().contest_statement_preview_service.build_html(
             contest_id,
-            user_id=int(ctx["user"]["id"]),
+            user_id=ctx["user"]["id"],
             username=user,
             source_kind=source_kind,
             language=safe_language,
         )
+    except ContestStatementReadDenied as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
         return PlainTextResponse(str(exc), status_code=422)
+    localized_properties = runtime().contest_service.localized_properties_map(
+        contest_id,
+        safe_language,
+    )
     ctx["page_single_column"] = True
     return template_response(
         request,
@@ -162,8 +144,8 @@ def contest_statement_review_page(
             "preview": preview,
             "review_items": _review_items(
                 contest_id,
-                str(ctx["contest"]["slug"]),
-                int(ctx["user"]["id"]),
+                ctx["contest"]["slug"],
+                ctx["user"]["id"],
                 preview,
             ),
         },
@@ -171,24 +153,25 @@ def contest_statement_review_page(
 
 
 def contest_statement_review_build(
-    request: Request,
     contest: str,
     user: Annotated[str, Depends(require_session_user)],
     source: str = "workspace",
     language: str = "",
 ):
-    ctx = _contest_ctx(contest, user, "overview", request=request)
-    _require_roster_problem_read(ctx)
+    ctx = _contest_ctx(contest, user, "overview")
+    contest_id = ctx["contest"]["id"]
     source_kind = _source(source)
-    safe_language = _language(int(ctx["contest"]["id"]), language)
+    safe_language = _language(contest_id, language)
     try:
         runtime().contest_statement_preview_service.build_html(
-            int(ctx["contest"]["id"]),
-            user_id=int(ctx["user"]["id"]),
+            contest_id,
+            user_id=ctx["user"]["id"],
             username=user,
             source_kind=source_kind,
             language=safe_language,
         )
+    except ContestStatementReadDenied as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
         return PlainTextResponse(str(exc), status_code=422)
     target = (
@@ -199,36 +182,29 @@ def contest_statement_review_build(
 
 
 def contest_statement_review_resource(
-    request: Request,
     contest: str,
     preview_id: str,
     name: str,
     user: Annotated[str, Depends(require_session_user)],
 ):
-    ctx = _contest_ctx(contest, user, "overview", request=request)
-    _require_roster_problem_read(ctx)
+    ctx = _contest_ctx(contest, user, "overview")
+    user_id = ctx["user"]["id"]
+    try:
+        roster = runtime().contest_statement_preview_service.readable_roster(
+            ctx["contest"]["id"], user_id,
+        )
+    except ContestStatementReadDenied as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     row = runtime().statement_preview_service.row(
         preview_id,
-        actor_user_id=int(ctx["user"]["id"]),
+        actor_user_id=user_id,
     )
-    if row is None or row["problem_id"] is None:
+    if row is None or row["problem_id"] not in {item["problem_id"] for item in roster}:
         raise HTTPException(status_code=404, detail="statement preview resource not found")
-    problem_ids = {
-        item["problem_id"]
-        for item in runtime().contest_service.contest_problems(int(ctx["contest"]["id"]))
-    }
-    if row["problem_id"] not in problem_ids:
-        raise HTTPException(status_code=404, detail="statement preview resource not found")
-    access = runtime().access_query.problem_context(
-        row["problem_id"],
-        int(ctx["user"]["id"]),
-    )
-    if not access["can_read"]:
-        raise HTTPException(status_code=403, detail=access["read_block_reason"])
     path = runtime().statement_preview_service.resource(
         preview_id,
         name,
-        actor_user_id=int(ctx["user"]["id"]),
+        actor_user_id=user_id,
     )
     if path is None:
         raise HTTPException(status_code=404, detail="statement preview resource not found")
@@ -236,26 +212,26 @@ def contest_statement_review_resource(
 
 
 def contest_statement_pdf_page(
-    request: Request,
     contest: str,
     user: Annotated[str, Depends(require_session_user)],
     source: str = "workspace",
     language: str = "",
 ):
-    ctx = _contest_ctx(contest, user, "overview", request=request)
-    _require_roster_problem_read(ctx)
-    contest_id = int(ctx["contest"]["id"])
+    ctx = _contest_ctx(contest, user, "overview")
+    contest_id = ctx["contest"]["id"]
     source_kind = _source(source)
     safe_language = _language(contest_id, language)
     try:
         preview = runtime().contest_statement_preview_service.build_pdf(
             contest_id,
-            contest_slug=str(ctx["contest"]["slug"]),
-            user_id=int(ctx["user"]["id"]),
+            contest_slug=ctx["contest"]["slug"],
+            user_id=ctx["user"]["id"],
             username=user,
             source_kind=source_kind,
             language=safe_language,
         )
+    except ContestStatementReadDenied as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
         return PlainTextResponse(str(exc), status_code=422)
     if preview["status"] != "ok":
@@ -267,7 +243,7 @@ def contest_statement_pdf_page(
         )
         latex_log = runtime().statement_preview_service.latex_log(
             preview["id"],
-            actor_user_id=int(ctx["user"]["id"]),
+            actor_user_id=ctx["user"]["id"],
         )
         return PlainTextResponse(
             latex_failure_text(detail, latex_log),
@@ -275,7 +251,7 @@ def contest_statement_pdf_page(
         )
     path = runtime().statement_preview_service.pdf(
         preview["id"],
-        actor_user_id=int(ctx["user"]["id"]),
+        actor_user_id=ctx["user"]["id"],
     )
     if path is None:
         raise HTTPException(

@@ -200,13 +200,14 @@ class StatementHtmlRenderer:
         resources_root: Path,
     ) -> list[str]:
         resources: list[str] = []
-        serial = 0
+        total_bytes = 0
+        limit_bytes = self._output_limit_bytes()
 
         def visit(node: object) -> None:
-            nonlocal serial
+            nonlocal total_bytes
             if isinstance(node, dict):
                 if node.get("t") == "Image":
-                    if serial >= _MAX_IMAGE_COUNT:
+                    if len(resources) >= _MAX_IMAGE_COUNT:
                         raise RuntimeError("statement contains too many images")
                     content = node.get("c")
                     if not isinstance(content, list) or len(content) != 3:
@@ -216,20 +217,17 @@ class StatementHtmlRenderer:
                         raise RuntimeError("Pandoc returned an invalid image target")
                     source = str(target[0])
                     page = self._image_page(content[0])
-                    serial += 1
                     name = self.copy_image(
                         source,
                         page=page,
-                        serial=serial,
+                        serial=len(resources) + 1,
                         source_root=source_root,
                         resources_root=resources_root,
                     )
                     target[0] = RESOURCE_PLACEHOLDER + name
                     resources.append(name)
-                    total_bytes = sum(
-                        (resources_root / item).stat().st_size for item in resources
-                    )
-                    if total_bytes > self._output_limit_bytes():
+                    total_bytes += (resources_root / name).stat().st_size
+                    if total_bytes > limit_bytes:
                         raise RuntimeError(
                             "statement image resources exceed the preview limit"
                         )

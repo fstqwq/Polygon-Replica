@@ -1,4 +1,5 @@
 import asyncio
+import re
 from pathlib import Path
 from unittest.mock import patch
 
@@ -403,7 +404,7 @@ class TestContestAccessActions(ContestActionBase):
             request, contest_slug, reader, source="workspace", language="english"
         )
         review_build = contest_statement_review_build(
-            request, contest_slug, reader, source="workspace", language="english"
+            contest_slug, reader, source="workspace", language="english"
         )
 
         def compile_pdf(spec: ExecSpec) -> ExecResult:
@@ -413,7 +414,7 @@ class TestContestAccessActions(ContestActionBase):
 
         with patch.object(runtime.tex_sandbox_backend, "run", side_effect=compile_pdf):
             pdf_page = contest_statement_pdf_page(
-                request, contest_slug, reader, source="workspace", language="english"
+                contest_slug, reader, source="workspace", language="english"
             )
         self.assertEqual(review_page.status_code, 200)
         self.assertIn("Contest reader statement.", review_page.body.decode("utf-8"))
@@ -436,6 +437,44 @@ class TestContestAccessActions(ContestActionBase):
             "Contest reader statement.",
             runtime.statement_preview_service.html_fragment(items[0]["preview_id"], actor_user_id=reader_row["id"]),
         )
+
+    def test_review_image_requires_its_actor_and_current_roster_access(self) -> None:
+        slug, contest_id, owner_id = self.create_contest("review-image")
+        _, problem_id, problem = self.add_owned_problem(contest_id, owner_id, "A", "chart")
+        reader = "carol"
+        reader_id = workspace_service.ensure_user(reader)["id"]
+        runtime.contest_service.grant_member_role(contest_id, reader, "read")
+        workspace = self._seed_workspace(problem, reader)
+        workspace_service.grant_repo_access(problem, reader, "read")
+        (workspace / "statement-assets").mkdir(exist_ok=True)
+        (workspace / "statement-assets/chart.png").write_bytes(b"PNG fixture")
+        (workspace / "statement-sections/english/legend.tex").write_text(
+            r"\includegraphics{chart.png}", encoding="utf-8",
+        )
+
+        def session(user_id: int) -> dict[str, str]:
+            token = runtime.auth_service.create_session_for_user(user_id)
+            return {"cookie": f"{runtime.config_values.AUTH_COOKIE_NAME}={token}"}
+
+        with TestClient(app, base_url="https://testserver") as client:
+            headers = session(reader_id)
+            page = client.get(
+                f"/contests/{slug}/statements/review",
+                params={"source": "workspace", "language": "english"},
+                headers=headers,
+            )
+            self.assertEqual(page.status_code, 200)
+            image = re.search(r'src="(/contests/[^"]+/statements/review/resources/[^"]+)"', page.text)
+            self.assertIsNotNone(image)
+            assert image is not None
+            url = image[1]
+            self.assertEqual(client.get(url, headers=headers).content, b"PNG fixture")
+            self.assertEqual(client.get(url, headers=session(owner_id)).status_code, 404)
+
+            _, other_id, _ = self.add_owned_problem(contest_id, owner_id, "B", "private")
+            self.assertEqual(client.get(url, headers=headers).status_code, 403)
+            runtime.contest_service.remove_problems(contest_id, [problem_id, other_id])
+            self.assertEqual(client.get(url, headers=headers).status_code, 404)
 
     def test_contest_reader_needs_direct_problem_read_for_review_and_download(self) -> None:
         contest_slug, contest_id, actor_user_id = self.create_contest(
