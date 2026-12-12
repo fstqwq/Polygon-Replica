@@ -1,5 +1,6 @@
-from dataclasses import dataclass
+from collections import defaultdict
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 from app.service.execution.codec import compile_diagnostics_payload
@@ -253,12 +254,6 @@ def visible_programs(
     return [program for program in programs if program.kind == TASK_SOLUTION_RUN]
 
 
-def _runtime_programs(
-    programs: tuple[VerificationProgram, ...],
-) -> list[VerificationProgram]:
-    return [program for program in programs if program.kind != TASK_GENERATE_INPUT]
-
-
 def _task_row_to_test_row(row: VerificationTaskRow) -> ExecutionTestRow:
     runtime_ms = 0 if row["runtime_sec"] is None else max(0, int(round(float(row["runtime_sec"]) * 1000.0)))
     cpu_ms = runtime_ms if row["cpu_sec"] is None else max(0, int(round(float(row["cpu_sec"]) * 1000.0)))
@@ -287,7 +282,6 @@ def _program_summary(
     mode: str,
     pass_limit: int,
     artifact_verification_id: str,
-    fail_flag: bool,
 ) -> tuple[VerificationProgramSummary, str]:
     ordered_rows = sorted(rows, key=lambda item: (str(item["test_name"]), str(item["id"])))
     tests: list[ExecutionTestRow] = []
@@ -340,8 +334,6 @@ def _program_summary(
                 compile_diagnostics.extend(task_diagnostics[:remaining])
         if (not error_text) and str(row["error_text"] or ""):
             error_text = str(row["error_text"] or "")
-    if fail_flag and (saw_cancelled or saw_pending) and (not saw_failed):
-        saw_failed = True
     if saw_running:
         run_status = VerificationStatus.RUNNING.value
     elif saw_queued:
@@ -386,22 +378,26 @@ def runtime_threshold_columns_from_tasks(
     artifact_verification_id: str,
     mode: str,
     pass_limit: int,
-    programs: tuple[VerificationProgram, ...],
-    rows: list[VerificationTaskRow],
+    programs: Sequence[VerificationProgram],
+    rows: Sequence[VerificationTaskRow],
     test_names: list[str],
-    fail_flag: bool,
 ) -> list[VerificationRuntimeColumn]:
+    rows_by_program: dict[str, list[VerificationTaskRow]] = defaultdict(list)
+    for row in rows:
+        if row["task_kind"] != TASK_GENERATE_INPUT:
+            rows_by_program[row["program_id"]].append(row)
+
     columns: list[VerificationRuntimeColumn] = []
-    for program in _runtime_programs(programs):
-        grouped_rows = [row for row in rows if str(row["program_id"] or "") == program.program_id]
+    for program in programs:
+        if program.kind == TASK_GENERATE_INPUT:
+            continue
         run_summary, run_status = _program_summary(
             program=program,
-            rows=grouped_rows,
+            rows=rows_by_program[program.program_id],
             test_names=test_names,
             mode=mode,
             pass_limit=pass_limit,
             artifact_verification_id=artifact_verification_id,
-            fail_flag=fail_flag,
         )
         columns.append(
             {

@@ -767,6 +767,10 @@ class TestVerificationCompletionService(VerificationServiceTestBase):
             "generator-0",
             "002.in",
         )
+        repeated_id = verification_task_id(verification_id, "generator-0", "003.in")
+        repeated_main_id = verification_task_id(verification_id, "accepted", "003.in")
+        input_ref = self.runtime_blob_store.put_bytes(b"same generated input\n").blob_ref
+        assert input_ref is not None
         main_id = verification_task_id(
             verification_id,
             "accepted",
@@ -777,6 +781,7 @@ class TestVerificationCompletionService(VerificationServiceTestBase):
             "solution-0",
             "002.in",
         )
+        leased_id = verification_task_id(verification_id, "solution-1", "002.in")
         self._activate_graph(
             verification_id,
             tasks=[
@@ -799,6 +804,23 @@ class TestVerificationCompletionService(VerificationServiceTestBase):
                     "status": VerificationTaskStatus.PENDING,
                 },
                 {
+                    "id": repeated_id,
+                    "task_kind": "generate-input",
+                    "source_path": "generators/gen.cpp",
+                    "program_id": "generator-0",
+                    "test_name": "003.in",
+                    "expected_behavior": "accepted",
+                    "verdict": "SK",
+                },
+                {
+                    "id": repeated_main_id,
+                    "task_kind": "main-correct",
+                    "source_path": "solutions/accepted.cpp",
+                    "program_id": "accepted",
+                    "test_name": "003.in",
+                    "expected_behavior": "accepted",
+                },
+                {
                     "id": main_id,
                     "task_kind": "main-correct",
                     "source_path": "solutions/accepted.cpp",
@@ -816,10 +838,22 @@ class TestVerificationCompletionService(VerificationServiceTestBase):
                     "expected_behavior": "wrong_answer",
                     "status": VerificationTaskStatus.PENDING,
                 },
+                {
+                    "id": leased_id,
+                    "task_kind": "solution-run",
+                    "source_path": "solutions/leased.cpp",
+                    "program_id": "solution-1",
+                    "test_name": "002.in",
+                    "expected_behavior": "accepted",
+                    "status": VerificationTaskStatus.LEASED,
+                },
             ],
             edges=[
                 (duplicate_id, main_id),
+                (duplicate_id, repeated_id),
+                (repeated_id, repeated_main_id),
                 (main_id, solution_id),
+                (main_id, leased_id),
             ],
         )
         task_store.commit_task_completions(
@@ -829,37 +863,35 @@ class TestVerificationCompletionService(VerificationServiceTestBase):
                     status=VerificationTaskStatus.DONE,
                     run_id="r-owner",
                     judgehost_task_id="jt-owner",
-                    result=make_execution_result(
-                        verdict="OK",
-                        output_ref="blob://same-generated-input",
-                    ),
-                    input_ref="blob://same-generated-input",
+                    result=make_execution_result(verdict="OK", output_ref=input_ref),
+                    input_ref=input_ref,
                 ),
             )
         )
-        task_store.commit_task_completions(
-            (
-                TaskCompletion(
-                    task_id=duplicate_id,
-                    status=VerificationTaskStatus.DONE,
-                    run_id="r-duplicate",
-                    judgehost_task_id="jt-duplicate",
-                    result=make_execution_result(
-                        verdict="OK",
-                        output_ref="blob://same-generated-input",
-                    ),
-                    input_ref="blob://same-generated-input",
-                ),
-            )
+        duplicate = TaskCompletion(
+            task_id=duplicate_id,
+            status=VerificationTaskStatus.DONE,
+            run_id="r-duplicate",
+            judgehost_task_id="jt-duplicate",
+            result=make_execution_result(verdict="OK", output_ref=input_ref),
+            input_ref=input_ref,
         )
+        initial = task_store.commit_task_completions((duplicate,))
+        replay = task_store.commit_task_completions((duplicate,))
+        self.assertEqual(
+            initial.skipped_task_ids,
+            {duplicate_id, main_id, solution_id, repeated_id, repeated_main_id},
+        )
+        self.assertEqual(replay.skipped_task_ids, initial.skipped_task_ids)
         rows = {str(row["id"]): row for row in task_store.list_rows(verification_id)}
+        self.assertEqual(rows[leased_id]["status"], VerificationTaskStatus.LEASED)
         self.assertEqual(str(rows[owner_id]["verdict"]), "OK")
         self.assertEqual(str(rows[duplicate_id]["verdict"]), "SK")
         self.assertIn(
             "duplicate generated input; skipped",
             str(rows[duplicate_id]["feedback_text"]),
         )
-        for task_id in (main_id, solution_id):
+        for task_id in (main_id, solution_id, repeated_main_id):
             self.assertEqual(str(rows[task_id]["status"]), VerificationTaskStatus.DONE)
             self.assertEqual(str(rows[task_id]["verdict"]), "SK")
             self.assertEqual(
@@ -875,7 +907,7 @@ class TestVerificationCompletionService(VerificationServiceTestBase):
               AND role='generated-input'
             ORDER BY test_name
             """,
-            [verification_id, "blob://same-generated-input"],
+            [verification_id, input_ref],
         )
         self.assertEqual(
             [
@@ -889,8 +921,13 @@ class TestVerificationCompletionService(VerificationServiceTestBase):
             [
                 (owner_id, "001.in", "generated-input"),
                 (duplicate_id, "002.in", "generated-input"),
+                (repeated_id, "003.in", "generated-input"),
             ],
         )
+        repeated = self.verification_service.verification_artifact(verification_id, "tests/003.in")
+        assert repeated is not None
+        self.assertEqual(repeated.filename, "003.in")
+        self.assertEqual(repeated.payload.path.read_bytes(), b"same generated input\n")
 
     def test_mixed_completion_batch_deduplicates_only_generated_inputs(self) -> None:
         verification_id = canonical_test_verification_id(f"mixed-dedup:{self.test_id}")

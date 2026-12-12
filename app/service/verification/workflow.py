@@ -280,42 +280,11 @@ def _publish_generate_task(task_row: VerificationTaskRow, *, execution: TaskExec
         if program is None or program.kind != TASK_GENERATE_INPUT:
             raise RuntimeError("verification generator program is unavailable")
         compile_spec = program.compile_spec
-        predecessor_task_id = str(task_row["predecessor_task_id"] or "")
-        if predecessor_task_id and str(task_row["verdict"] or "").upper() == "SK":
-            owner = next(
-                (
-                    row
-                    for row in execution.task_store.list_rows(
-                        execution.verification_id
-                    )
-                    if str(row["id"] or "") == predecessor_task_id
-                ),
-                None,
+        predecessor_task_id = task_row["predecessor_task_id"]
+        if predecessor_task_id and task_row["result"].verdict == "SK":
+            owner_input_ref = execution.task_store.completed_generator_input_ref(
+                execution.verification_id, predecessor_task_id,
             )
-            if owner is None or owner["status"] != VerificationTaskStatus.DONE:
-                reason = "duplicate generator owner result is unavailable"
-                result = _empty_task_result(
-                    task_id=task_id,
-                    status=VerificationTaskStatus.FAILED,
-                    verdict="FL",
-                    run_id=run_id,
-                    judgehost_task_id="",
-                    error_text=reason,
-                    fail_reason=verification_task_fail_reason(task_row, error_text=reason),
-                )
-                return TaskPublishResult(
-                    task_id=task_id,
-                    run_id=run_id,
-                    judgehost_task_id="",
-                    terminal_result=result,
-                )
-            owner_output_ref = str(owner["output_ref"] or "")
-            feedback_text = str(task_row["feedback_text"] or "")
-            if not feedback_text:
-                feedback_text = (
-                    "duplicate generator invocation; skipped, same as "
-                    f"{owner['test_name']}"
-                )
             return TaskPublishResult(
                 task_id=task_id,
                 run_id=run_id,
@@ -325,11 +294,8 @@ def _publish_generate_task(task_row: VerificationTaskRow, *, execution: TaskExec
                     status=VerificationTaskStatus.DONE,
                     run_id=run_id,
                     judgehost_task_id="",
-                    result=normalize_execution_result(
-                        verdict="SK",
-                        feedback=feedback_text,
-                    ),
-                    input_ref=owner_output_ref,
+                    result=task_row["result"],
+                    input_ref=owner_input_ref,
                 ),
             )
         sample_markup = (
@@ -779,7 +745,6 @@ def run_workspace_verification_dag(
                     programs=graph.programs,
                     rows=rows,
                     test_names=test_names,
-                    fail_flag=parent_status == VerificationStatus.FAILED,
                 ),
                 time_limit_ms=time_limit_ms_from_run_config_json(
                     str(execution_plan.run_verification_payload_base.get("run_config_json") or ""),
@@ -817,17 +782,14 @@ def run_workspace_verification_dag(
                 updated_detail["failed_check"] = sanity_result.check_name
                 updated_detail["failed_test"] = sanity_result.failed_test
                 updated_detail["error"] = sanity_result.error
-            verification_service.finish_sanity(
+            transition = verification_service.finish_sanity(
                 SanityFinish.build(
                     verification_id,
                     detail=updated_detail,
                     sample_output_markup=sanity_result.output_markup,
                 )
             )
-            snapshot = verification_service.verification_snapshot(
-                verification_id
-            )
-            if snapshot is None:
+            if transition.outcome == "missing":
                 raise RuntimeError("verification disappeared after sanity checks")
         # Schedule only after final detail and status writes are durable.
         judgehost.schedule_verification_cleanup(verification_id)

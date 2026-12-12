@@ -500,6 +500,24 @@ class VerificationTaskStore:
         results: dict[str, ExecutionResult] = {}
         return [self._decorate_row(index + 1, row, results=results) for index, row in enumerate(ordered)]
 
+    def completed_generator_input_ref(self, verification_id: str, task_id: str) -> str:
+        """Read the input published atomically with a duplicate invocation's owner."""
+        row = self.db.fetch_one(
+            """
+            SELECT artifact.artifact_ref
+            FROM verification_tasks task
+            JOIN verification_task_artifacts artifact
+              ON artifact.verification_id=task.verification_id AND artifact.task_id=task.id
+            WHERE task.verification_id=? AND task.id=?
+              AND task.task_kind='generate-input' AND task.final_status='done'
+              AND artifact.pass_number=0 AND artifact.role='generated-input'
+            """,
+            [verification_id, task_id],
+        )
+        if row is None:
+            raise RuntimeError("duplicate generator owner result is unavailable")
+        return str(row["artifact_ref"])
+
     def snapshot_rows(
         self,
         conn: sqlite3.Connection,
@@ -748,63 +766,100 @@ class VerificationTaskStore:
                     changed.append(task_id)
         return changed
 
-    def _skip_pending_descendants(
-        self,
+    @staticmethod
+    def _generator_descendants(
         conn: sqlite3.Connection,
         *,
         verification_id: str,
         root_task_ids: set[str],
-        active_task_ids: set[str],
-        feedback_text: str,
-    ) -> set[str]:
-        if not root_task_ids:
-            return set()
+        replayed_root_ids: set[str],
+    ) -> tuple[set[str], set[str]]:
+        """Collect open descendants and durable skips under replayed generators."""
+        # Activation guarantees an acyclic graph with one parent per task.
+        # Traverse through terminal children so a replay sees the entire subtree.
         rows = conn.execute(
-            """
-            SELECT id, predecessor_task_id, final_status
-            FROM verification_tasks
-            WHERE verification_id=?
-            """,
-            [verification_id],
-        ).fetchall()
-        children_by_parent: dict[str, list[str]] = {}
-        final_status_by_id: dict[str, str] = {}
-        for row in rows:
-            task_id = str(row["id"] or "")
-            parent_id = str(row["predecessor_task_id"] or "")
-            final_status_by_id[task_id] = str(row["final_status"] or "")
-            if parent_id:
-                children_by_parent.setdefault(parent_id, []).append(task_id)
-
-        skipped: set[str] = set()
-        stack = list(root_task_ids)
-        while stack:
-            parent_id = stack.pop()
-            for child_id in children_by_parent.get(parent_id, []):
-                stack.append(child_id)
-                if child_id in active_task_ids or final_status_by_id.get(child_id, ""):
-                    continue
-                conn.execute(
-                    """
-                    UPDATE verification_tasks
-                    SET final_status=?, result_json=?, finished_at=?
-                    WHERE id=? AND final_status=''
-                    """,
-                    [
-                        VerificationTaskStatus.DONE.value,
-                        execution_result_json(
-                            normalize_execution_result(
-                                verdict="SK",
-                                feedback=self._normalize_display_text(feedback_text),
-                            )
-                        ),
-                        now_iso(),
-                        child_id,
-                    ],
+            f"""
+            WITH RECURSIVE descendants(root_id,id) AS (
+                SELECT predecessor_task_id,id
+                FROM verification_tasks
+                WHERE verification_id=? AND predecessor_task_id IN (
+                    {','.join('?' for _ in root_task_ids)}
                 )
-                if conn.execute("SELECT changes()").fetchone()[0] > 0:
-                    skipped.add(child_id)
-                    final_status_by_id[child_id] = VerificationTaskStatus.DONE.value
+                UNION ALL
+                SELECT parent.root_id,task.id
+                FROM descendants parent
+                JOIN verification_tasks task ON task.predecessor_task_id=parent.id
+                WHERE task.verification_id=?
+            )
+            SELECT descendants.root_id,task.id,task.final_status,
+                   CASE WHEN task.final_status='done' THEN task.result_json END AS result_json
+            FROM descendants JOIN verification_tasks task ON task.id=descendants.id
+            """,
+            [verification_id, *root_task_ids, verification_id],
+        )
+        pending: set[str] = set()
+        replayed: set[str] = set()
+        for row in rows:
+            if row["final_status"] == "":
+                pending.add(row["id"])
+            elif (
+                row["root_id"] in replayed_root_ids
+                and row["final_status"] == VerificationTaskStatus.DONE
+                and execution_result_from_json(row["result_json"]).verdict == "SK"
+            ):
+                replayed.add(row["id"])
+        return pending, replayed
+
+    def _skip_pending_descendants(
+        self, conn: sqlite3.Connection, pending: set[str],
+    ) -> set[str]:
+        # Admission is paused until after commit. Only inspect bindings in the
+        # affected subtree, and release the runtime lock before updating SQLite.
+        with self._runtime_lock:
+            unbound = {task_id for task_id in pending if task_id not in self._runtime_by_task_id}
+        if not unbound:
+            return set()
+        result_json = execution_result_json(
+            normalize_execution_result(
+                verdict="SK",
+                feedback=self._normalize_display_text("skipped because generate-input was skipped"),
+            )
+        )
+        rows = conn.execute(
+            f"""
+            UPDATE verification_tasks
+            SET final_status='done', result_json=?, finished_at=?
+            WHERE id IN ({','.join('?' for _ in unbound)}) AND final_status=''
+            RETURNING id,task_kind
+            """,
+            [result_json, now_iso(), *unbound],
+        )
+        skipped: set[str] = set()
+        generators: list[str] = []
+        for row in rows:
+            skipped.add(row["id"])
+            if row["task_kind"] == "generate-input":
+                generators.append(row["id"])
+        if generators:
+            # Repeated invocations depend directly on the first invocation.
+            # A content duplicate skips that whole subtree before the scheduler
+            # can publish the input under each repeated testcase's own name.
+            conn.execute(
+                f"""
+                INSERT INTO verification_task_artifacts(
+                    verification_id,task_id,test_name,pass_number,role,artifact_ref,download_filename
+                )
+                SELECT task.verification_id,task.id,task.test_name,0,'generated-input',
+                       owner.artifact_ref,task.test_name
+                FROM verification_tasks task
+                JOIN verification_task_artifacts owner
+                  ON owner.verification_id=task.verification_id
+                 AND owner.task_id=task.predecessor_task_id
+                 AND owner.pass_number=0 AND owner.role='generated-input'
+                WHERE task.id IN ({','.join('?' for _ in generators)})
+                """,
+                generators,
+            )
         return skipped
 
     def _cancel_open_tasks(
@@ -1220,48 +1275,14 @@ class VerificationTaskStore:
                     with self._runtime_lock:
                         self._paused_verifications.add(verification_id)
                         paused_verification_id = verification_id
-                        active_task_ids = set(self._runtime_by_task_id)
-                    skipped_task_ids.update(
-                        self._skip_pending_descendants(
-                            conn,
-                            verification_id=verification_id,
-                            root_task_ids=skipped_generator_ids,
-                            active_task_ids=active_task_ids,
-                            feedback_text="skipped because generate-input was skipped",
-                        )
+                    pending, replayed = self._generator_descendants(
+                        conn,
+                        verification_id=verification_id,
+                        root_task_ids=skipped_generator_ids,
+                        replayed_root_ids=stale_skipped_generator_ids,
                     )
-                for root_task_id in stale_skipped_generator_ids:
-                    durable_descendants = conn.execute(
-                        """
-                        WITH RECURSIVE descendants(id) AS (
-                            SELECT ?
-                            UNION
-                            SELECT task.id
-                            FROM verification_tasks task
-                            JOIN descendants parent
-                              ON task.predecessor_task_id=parent.id
-                            WHERE task.verification_id=?
-                        )
-                        SELECT task.id,task.result_json
-                        FROM verification_tasks task
-                        JOIN descendants ON descendants.id=task.id
-                        WHERE task.id<>? AND task.final_status=?
-                        """,
-                        [
-                            root_task_id,
-                            verification_id,
-                            root_task_id,
-                            VerificationTaskStatus.DONE.value,
-                        ],
-                    ).fetchall()
-                    skipped_task_ids.update(
-                        str(item["id"])
-                        for item in durable_descendants
-                        if execution_result_from_json(
-                            str(item["result_json"] or "{}")
-                        ).verdict.upper()
-                        == "SK"
-                    )
+                    skipped_task_ids.update(self._skip_pending_descendants(conn, pending))
+                    skipped_task_ids.update(replayed)
                 if skipped_task_ids and not new_failure_reason:
                     skipped_rows = conn.execute(
                         f"""

@@ -8,8 +8,10 @@ from app.service.verification.diagnostic import (
     task_diagnostic_snapshot_from_json,
     task_diagnostic_snapshot_json,
 )
-from app.service.verification.lifecycle import verification_task_id
-from app.service.verification.types import VerificationTaskStatus
+from app.service.verification.lifecycle import TASK_MAIN_CORRECT, TASK_SOLUTION_RUN, verification_task_id
+from app.service.verification.runtime_threshold import evaluate_summary_runtime_threshold
+from app.service.verification.types import VerificationTaskRow, VerificationTaskStatus
+from app.service.verification.workflow_policy import runtime_threshold_columns_from_tasks
 
 from tests.identity_helpers import canonical_test_verification_id
 from tests.verification_policy_fixture import VerificationPolicyTestBase
@@ -108,20 +110,15 @@ class TestVerificationPolicy(VerificationPolicyTestBase):
             ],
         )
 
-    def test_runtime_threshold_columns_include_main_correct_source(self) -> None:
-        from app.service.verification.runtime_threshold import evaluate_summary_runtime_threshold
-        from app.service.verification.lifecycle import TASK_MAIN_CORRECT, TASK_SOLUTION_RUN
-        from app.service.verification.workflow_policy import (
-            runtime_threshold_columns_from_tasks,
-        )
-
+    def test_runtime_threshold_columns_preserve_program_order_and_individual_timings(self) -> None:
         def row(
             *,
             task_id: str,
             task_kind: str,
             source_path: str,
             program_id: str,
-        ) -> dict[str, object]:
+            seconds: float,
+        ) -> VerificationTaskRow:
             return {
                 "id": task_id,
                 "verification_id": "ver-runtime-columns",
@@ -136,13 +133,14 @@ class TestVerificationPolicy(VerificationPolicyTestBase):
                 "verdict": "OK",
                 "run_id": "",
                 "judgehost_task_id": "",
-                "runtime_sec": 0.6,
-                "cpu_sec": 0.6,
-                "wall_sec": 0.6,
+                "runtime_sec": seconds,
+                "cpu_sec": seconds,
+                "wall_sec": seconds,
                 "memory_kb": 1024,
                 "answer_correct": True,
                 "compile_log": "",
                 "result": ExecutionResult(),
+                "result_json": "{}",
                 "error_text": "",
                 "feedback_text": "",
                 "output_ref": "",
@@ -172,26 +170,29 @@ class TestVerificationPolicy(VerificationPolicyTestBase):
             ],
             rows=[
                 row(
-                    task_id="vt-main",
-                    task_kind=TASK_MAIN_CORRECT,
-                    source_path="solutions/std.cpp",
-                    program_id="accepted",
-                ),
-                row(
                     task_id="vt-solution",
                     task_kind=TASK_SOLUTION_RUN,
                     source_path="solutions/other.cpp",
                     program_id="solution-0",
+                    seconds=0.2,
+                ),
+                row(
+                    task_id="vt-main",
+                    task_kind=TASK_MAIN_CORRECT,
+                    source_path="solutions/std.cpp",
+                    program_id="accepted",
+                    seconds=0.6,
                 ),
             ],
             test_names=["001.in"],
-            fail_flag=False,
         )
 
-        by_source = {str(column["source"]): column for column in columns}
-        self.assertIn("solutions/std.cpp", by_source)
+        self.assertEqual(
+            [(column["source"], column["summary"]["usage"]["time_user_ms_total"]) for column in columns],
+            [("solutions/std.cpp", 600), ("solutions/other.cpp", 200)],
+        )
         report = evaluate_summary_runtime_threshold(
-            summary=dict(by_source["solutions/std.cpp"]["summary"]),
+            summary=columns[0]["summary"],
             source="solutions/std.cpp",
             time_limit_ms=1000,
         )

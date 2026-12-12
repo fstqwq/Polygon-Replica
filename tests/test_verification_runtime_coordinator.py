@@ -82,6 +82,27 @@ class TestVerificationRuntimeCoordinator(VerificationExecutionTestBase):
             edges=[(row["predecessor_task_id"], row["id"]) for row in rows if row["predecessor_task_id"]],
         )
 
+    def test_duplicate_generator_invocation_publishes_original_input_under_both_names(self) -> None:
+        # The owner is first in plan order but last in testcase sort order.
+        execution = self._execution(test_names=("002.in", "001.in"), sanity_status="skipped")
+        with reporting_judgehost(runtime.judgehost_task_service, self._echo_reply):
+            with self._running(execution) as running:
+                running.result(timeout=10)
+
+        service = runtime.verification_service
+        snapshot = service.verification_snapshot(execution.verification_id)
+        assert snapshot is not None
+        self.assertEqual(snapshot["record"]["status"], "ok")
+        verdicts = {(row["test_name"], row["task_kind"]): row["verdict"] for row in snapshot["tasks"]}
+        self.assertEqual(verdicts[("002.in", "generate-input")], "OK")
+        self.assertEqual(verdicts[("001.in", "generate-input")], "SK")
+        self.assertEqual(verdicts[("001.in", "main-correct")], "SK")
+        for name in ("002.in", "001.in"):
+            artifact = service.verification_artifact(execution.verification_id, f"tests/{name}")
+            assert artifact is not None
+            self.assertEqual(artifact.filename, name)
+            self.assertEqual(artifact.payload.path.read_bytes(), b"1\n")
+
     def test_cached_results_cross_publication_batches_without_an_external_host(self) -> None:
         test_names = tuple(f"{index:03}.in" for index in range(1, 258))
         cold = self._execution(test_names=test_names, unique_inputs=True, bypass_case_result_cache=False, sanity_status="skipped")
