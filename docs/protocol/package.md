@@ -128,7 +128,7 @@ The `qoj` adapter emits the source data archive consumed by QOJ's **Sync Test Da
 
 | Area | Contract |
 | --- | --- |
-| Tests | Ordered tests use `1.in`, `1.ans`, and so on. Sample display payloads are repeated as `ex_1.in`, `ex_1.ans`, and so on. An interactive test without a canonical answer receives an empty `.ans`. |
+| Tests | Ordered tests use `1.in`, `1.ans`, and so on. Each marked sample also produces an extra test pair such as `ex_1.in` and `ex_1.ans`. The adapter uses explicit sample input and output payloads when present and otherwise copies the corresponding judge files. An interactive test without a canonical answer receives an empty `.ans`. |
 | Configuration | `problem.conf` selects the built-in judger, one 100-point subtask, and the published limits. Memory above QOJ's 6144 MiB ceiling and `pass_limit > 2` are rejected. |
 | Modes | Two-pass output uses `polygon_runtwice`. Interactive two-pass output also uses `polygon_runtwice_interactive` and `interactor_run_type default`. |
 | Checker | Exact vendored `ncmp.cpp`, `wcmp.cpp`, and `fcmp.cpp` use the corresponding built-in checker. Custom source becomes `chk.cpp`; a missing pass-fail checker receives a byte-exact `chk.cpp`. Interactive packages use `irscmp`. |
@@ -137,7 +137,19 @@ The `qoj` adapter emits the source data archive consumed by QOJ's **Sync Test Da
 | Attachments | Participant files retain their relative paths below `download/`. QOJ Sync creates the contestant download archive. |
 | Unsupported | Custom judgers or managers, `require/`, communication mode, submit-answer mode, and custom scoring or subtask dependencies. |
 
-This subset follows the [QOJ problem-data guide](https://qoj.ac/blog/qingyu/blog/1423).
+The adapter sets both `n_ex_tests` and `n_sample_tests` to the number of marked
+samples. QOJ judges these extra tests and includes them in the contestant download
+by default. Authors should ensure each exported pair is valid for judging and
+safe to release. Structured presentation text and interaction transcripts remain
+in the statement PDF. See the [QOJ problem-data guide](https://qoj.ac/blog/qingyu/blog/4904).
+
+The [adapter tests](../../tests/test_qoj_export_package.py) check the counts,
+explicit overrides, and interactive answers. The single-pass archive matrix in
+[contest package tests](../../tests/test_contest_packages.py) also exports a
+plain problem with an empty displayed output in `sample_json`. Its `ex_3.ans`
+must keep the judge answer because QOJ runs this pair as an extra test. For
+samples that should stay private, review the QOJ settings `dont_download_sample`
+and `dont_download_sample_output` before synchronization.
 
 ### Nowcoder package
 

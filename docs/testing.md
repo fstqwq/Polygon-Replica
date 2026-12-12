@@ -2,6 +2,32 @@
 
 The owning product, protocol, or service document defines intended behavior. A test records executable evidence for a consequence of that behavior; it does not create the contract. When the contract changes, obsolete tests change or disappear with it.
 
+## Finding the reason for a behavior
+
+Start with the owning protocol. For a surprising external format or historical
+edge case, record the reason, the consequence of changing it, and a link to the
+smallest relevant test there. Link the upstream rule when it determines the
+behavior. Keep the example in the test and reuse existing fixtures when possible.
+
+For example, the [QOJ package contract](protocol/package.md#qoj-package)
+explains which sample files are judged and distributed. The adapter test covers
+explicit overrides. The contest archive matrix covers the full path from
+authored `sample_json` to the downloaded problem package.
+
+Use [resource groups](../tests/resource-groups.md) for the full suite and timing
+reports. For a focused local check, run the relevant module or method in a fresh
+interpreter in the selected Linux environment. For example, from the repo root
+
+```bash
+python -m unittest tests.test_qoj_export_package
+python -m unittest tests.test_contest_packages.TestContestPackageDownload.test_single_pass_interactive_archive_matrix
+```
+
+Focused runs supplement the resource checks in the group runner. When reducing
+waiting time, preserve the real completion and cancellation paths. A test peer
+can use a short idle poll when its contract is delivery. Tests of long polling
+and lock release need the normal service wait.
+
 ## Selecting tests
 
 Add or retain a test when the behavior is stable, the consequence is deterministic, the test would fail if the behavior regressed, and the regression risk justifies its maintenance cost.

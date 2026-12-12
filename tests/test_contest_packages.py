@@ -303,6 +303,15 @@ class TestContestPackageDownload(E2ETestBase):
                                         {"input": "manual input", "output": "manual output"},
                                         {"input": "no output", "output": ""},
                                     ])
+                            elif fmt == "qoj" and passes == 1:
+                                # QOJ judges ex_* and distributes the first n_sample_tests.
+                                # The third pair is presentation-only in the statement.
+                                with zipfile.ZipFile(io.BytesIO(ordinary)) as plain:
+                                    conf = plain.read("problem.conf").decode().splitlines()
+                                    self.assertIn("n_ex_tests 3", conf)
+                                    self.assertIn("n_sample_tests 3", conf)
+                                    self.assertEqual(plain.read("ex_3.in"), b"003")
+                                    self.assertEqual(plain.read("ex_3.ans"), b"judge answer")
                             with zipfile.ZipFile(io.BytesIO(outer.read("packages/E-alice-game.zip"))) as inner:
                                 self._check_archive(inner, fmt, passes)
                     finally:
