@@ -334,7 +334,7 @@ class TestVerificationAdapters(VerificationExecutionTestBase):
                     self._assert_closed_batches(verification_id, {"manual_validate.cpp"})
                     hostname = self.random_id("after-cancel")
                     runtime.judgehost_task_service.domjudge_register_host(hostname)
-                    self.assertEqual(runtime.judgehost_task_service.domjudge_fetch_work(hostname), [])
+                    self.assertEqual(runtime.judgehost_task_service.domjudge_fetch_work(hostname, long_poll_sec=0), [])
 
     def test_cancellation_before_or_during_registration_prevents_new_runtime_work(self) -> None:
         registry = runtime.verification_runtime_registry

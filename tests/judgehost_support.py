@@ -32,7 +32,9 @@ def reporting_judgehost(
     def consume() -> None:
         try:
             while not stopped.is_set():
-                work_rows = service.domjudge_fetch_work(hostname)
+                # The peer's stop event cannot wake a pending scheduler poll.
+                # Keep the real wait and delivery path, with a short idle budget.
+                work_rows = service.domjudge_fetch_work(hostname, long_poll_sec=0.05)
                 if not work_rows:
                     stopped.wait(0.01)
                 for work in work_rows:

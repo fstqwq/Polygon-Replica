@@ -117,7 +117,7 @@ class TestJudgehostService(E2ETestBase):
         with patch.object(
             BatchPayloadMaterializer, "materialize", side_effect=OSError("disk write failed"),
         ):
-            self.assertEqual(service.domjudge_fetch_work(host), [])
+            self.assertEqual(service.domjudge_fetch_work(host, long_poll_sec=0), [])
         failed = service.task_snapshot_for_run(failed_run)
         self.assertIsNotNone(failed)
         self.assertEqual(failed["status"], "failed")
@@ -175,13 +175,13 @@ class TestJudgehostService(E2ETestBase):
             patch.object(BatchPayloadMaterializer, "materialize", side_effect=OSError("disk write failed")),
             patch.object(runtime.db, "write_transaction", side_effect=OSError("database unavailable")),
         ):
-            self.assertEqual(service.domjudge_fetch_work(host), [])
+            self.assertEqual(service.domjudge_fetch_work(host, long_poll_sec=0), [])
         pending = db_fetch_one("SELECT final_status FROM verification_tasks WHERE id=?", [main_id])
         self.assertEqual(pending["final_status"], "")
 
         # Let the bounded publication retry become due; fetch-work drives recovery.
         time.sleep(0.3)
-        self.assertEqual(service.domjudge_fetch_work(host), [])
+        self.assertEqual(service.domjudge_fetch_work(host, long_poll_sec=0), [])
         main = db_fetch_one("SELECT final_status,result_json FROM verification_tasks WHERE id=?", [main_id])
         dependent = db_fetch_one("SELECT final_status FROM verification_tasks WHERE id=?", [dependent_id])
         parent = db_fetch_one("SELECT status,fail_reason FROM verifications WHERE id=?", [verification_id])
@@ -918,7 +918,7 @@ class TestJudgehostService(E2ETestBase):
             expected_task_status,
         )
         self.assertEqual(str(persisted["verdict"]), expected_verdict)
-        self.assertEqual(service.domjudge_fetch_work(host, max_batchsize=1), [])
+        self.assertEqual(service.domjudge_fetch_work(host, max_batchsize=1, long_poll_sec=0), [])
 
     def test_late_task_inherits_persisted_compile_failure(self) -> None:
         self._assert_late_task_inherits_program_failure(failure_kind="compiler-error")
@@ -2159,7 +2159,7 @@ class TestJudgehostService(E2ETestBase):
         self.assertTrue(_host_row().get("online"))
 
         _mark_host_stale()
-        second_rows = service.domjudge_fetch_work(host, max_batchsize=1)
+        second_rows = service.domjudge_fetch_work(host, max_batchsize=1, long_poll_sec=0)
         self.assertEqual(second_rows, [])
         self.assertTrue(_host_row().get("online"))
 
@@ -3068,7 +3068,7 @@ class TestJudgehostService(E2ETestBase):
             compile_only=True,
             prepared_payload=prepared,
         )
-        rows_b = service.domjudge_fetch_work(host, max_batchsize=16)
+        rows_b = service.domjudge_fetch_work(host, max_batchsize=16, long_poll_sec=0)
         self.assertFalse(bool(self._work_rows_for_task(service, rows_b, task_b)))
         result = service.wait_for_task_result(task_b, timeout_sec=2.0)
         self.assertEqual(result["task_status"], "completed")
@@ -3157,7 +3157,7 @@ class TestJudgehostService(E2ETestBase):
             verification_source="problem.solution.save_source",
             compile_only=True,
         )
-        rows_b = service.domjudge_fetch_work(host, max_batchsize=16)
+        rows_b = service.domjudge_fetch_work(host, max_batchsize=16, long_poll_sec=0)
         self.assertFalse(bool(self._work_rows_for_task(service, rows_b, task_b)))
         result = service.wait_for_task_result(task_b, timeout_sec=2.0)
         self.assertEqual(result["task_status"], "completed")

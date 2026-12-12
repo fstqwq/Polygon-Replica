@@ -172,7 +172,6 @@ class Judgehost:
             self._materializer,
             self._configuration,
             self._hosts,
-            5.0,
         )
         self._task_batch_admission = TaskBatchAdmission(
             self._batch_runtime,
@@ -589,10 +588,13 @@ class Judgehost:
         self,
         hostname: str,
         max_batchsize: int | None = None,
+        *,
+        long_poll_sec: float = 5.0,
     ) -> list[DomjudgeWork]:
         outcome = self._dispatch.domjudge_fetch_work(
             hostname,
             max_batchsize,
+            long_poll_sec=long_poll_sec,
             publish_results=self._publish_batches,
             admission_gate=self._admission_gate,
         )

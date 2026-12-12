@@ -55,7 +55,6 @@ class JudgehostDispatch:
         materializer: BatchPayloadMaterializer,
         configuration: JudgehostConfiguration,
         hosts: JudgehostHostRegistry,
-        fetch_long_poll_sec: float,
     ) -> None:
         self._batch_runtime = batch_runtime
         self._tasks = tasks
@@ -65,7 +64,6 @@ class JudgehostDispatch:
         self._materializer = materializer
         self._configuration = configuration
         self._hosts = hosts
-        self._fetch_long_poll_sec = fetch_long_poll_sec
 
     def domjudge_register_host(self, hostname: str) -> HostRegistrationOutcome:
         safe_host = normalize_judgehost_hostname(hostname)
@@ -389,6 +387,7 @@ class JudgehostDispatch:
         hostname: str,
         max_batchsize: int | None = None,
         *,
+        long_poll_sec: float,
         publish_results: Callable[[tuple[int, ...]], None],
         admission_gate: MaintenanceAdmissionGate | None = None,
     ) -> DispatchOutcome:
@@ -473,7 +472,7 @@ class JudgehostDispatch:
                 affected_batch_ids.clear()
                 continue
             if long_poll_deadline is None:
-                long_poll_deadline = time.monotonic() + self._fetch_long_poll_sec
+                long_poll_deadline = time.monotonic() + long_poll_sec
             remaining = long_poll_deadline - time.monotonic()
             if remaining > 0:
                 if self._batch_runtime.wait_for_ready_batch(remaining):

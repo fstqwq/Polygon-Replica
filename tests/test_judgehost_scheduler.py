@@ -450,7 +450,7 @@ class TestJudgehostScheduler(unittest.TestCase):
                     )
                 dispatch = JudgehostDispatch(
                     scheduler, JudgehostTaskRegistry(), None, scripts, cache, None,
-                    JudgehostConfiguration(build_config_values()), JudgehostHostRegistry(), 0,
+                    JudgehostConfiguration(build_config_values()), JudgehostHostRegistry(),
                 )
                 scheduler.activate_task_cases("digest-task", now_text=now_text)
                 for settings in (original, changed):
