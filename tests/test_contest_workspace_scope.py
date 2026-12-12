@@ -14,6 +14,7 @@ from app.impl.contest.workspace_scope import (
     build_contest_problem_href,
     resolve_problem_contest_scope,
 )
+from tests.common import override_config_values
 from tests.contest_support import ContestActionBase
 from tests.ui_support import AUTH_COOKIE_NAME, runtime, workspace_service
 
@@ -385,10 +386,16 @@ class TestContestWorkspaceScope(ContestActionBase):
             runtime.workspace_service.ensure_workspace("alice/sample", "alice")
         )
         (workspace / "notes").mkdir(exist_ok=True)
+        # A full sibling folder must leave the selected folder's links accessible.
+        attachments = workspace / "attachments"
+        attachments.mkdir(exist_ok=True)
+        for index in range(16):
+            (attachments / f"file-{index}.txt").touch()
 
         from app.main import app
 
         with TestClient(app, base_url="https://testserver") as client:
+            override_config_values(self, runtime.config_values, WORKSPACE_FILE_LIST_LIMIT=16)
             page = client.get(
                 f"/problems/alice/sample/files?path=config%2Fproblem.json"
                 f"&contest={contest_slug}",

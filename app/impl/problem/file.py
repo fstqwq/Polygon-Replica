@@ -2,7 +2,7 @@ from pathlib import Path, PurePosixPath
 from typing import Annotated
 
 from fastapi import Depends, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, RedirectResponse
 
 from app.impl.auth.session import require_session_user
 from app.impl.auth.shared import redirect_response, template_response
@@ -22,10 +22,7 @@ from app.impl.workspace.context_operation import (
 from app.impl.workspace.context_ui import page_ctx
 from app.impl.workspace.context_model import ProblemPageContext
 from app.main_util import problem_slug_leaf
-from app.service.platform.workspace_path import (
-    normalize_workspace_rel_path,
-    safe_workspace_path,
-)
+from app.service.platform.workspace_path import safe_workspace_path
 from app.service.statement.constant import STATEMENT_DEFAULT_FILES
 
 
@@ -75,8 +72,29 @@ def files_page(request: Request, problem: str, user: Annotated[str, Depends(requ
         contest_workspace=contest_workspace_context_from_request(request),
     )
     workspace = Path(ctx['workspace']['path'])
-    selected = normalize_workspace_rel_path(request.query_params.get('path'))
-    requested_dir = request.query_params.get('dir')
+    files = runtime().workspace_file_service
+    file_limit = runtime().config_values.integer("WORKSPACE_FILE_LIST_LIMIT")
+    message = ''
+    try:
+        selected = files.normalize_path(request.query_params.get('path'), allow_empty=True)
+    except ValueError as exc:
+        selected = ''
+        message = str(exc)
+    parent = _repository_parent(selected)
+    try:
+        listing = files.list_directory(
+            workspace,
+            request.query_params.get('dir', parent),
+            limit=file_limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    browser = build_repo_browser_context(
+        listing,
+        root_label=problem_slug_leaf(ctx['problem']['slug']),
+    )
+    if parent != listing.base_path:
+        selected = ''
     line_raw = request.query_params.get('line')
     selected_line = parse_line_param(line_raw, default=1)
     content = ''
@@ -85,39 +103,13 @@ def files_page(request: Request, problem: str, user: Annotated[str, Depends(requ
     selected_is_binary = False
     selected_is_pdf = False
     selected_media_type = ''
-    auto_message = ''
-    files, files_truncated = runtime().workspace_file_service.list_paths(
-        workspace,
-        limit=runtime().config_values.integer("WORKSPACE_FILE_LIST_LIMIT"),
-        require_allowed_root=False,
-    )
-    if requested_dir is None and selected:
-        requested_dir = _repository_parent(selected)
-    browser = build_repo_browser_context(
-        workspace,
-        files,
-        requested_dir or '',
-        root_label=problem_slug_leaf(ctx['problem']['slug']),
-    )
     if selected:
-        try:
-            selected = runtime().workspace_file_service.normalize_path(
-                selected,
-                require_allowed_root=False,
-            )
-        except (HTTPException, ValueError):
-            selected = ''
-            auto_message = 'invalid path'
-    if selected and _repository_parent(selected) != browser['directory']:
-        selected = ''
-    if selected:
-        selected_view = runtime().workspace_file_service.file_view(
+        selected_view = files.file_view(
             workspace,
             selected,
             char_limit=runtime().config_values.integer(
                 "WORKSPACE_FILE_VIEW_CHAR_LIMIT"
             ),
-            require_allowed_root=False,
         )
         if selected_view.is_dir:
             selected = ''
@@ -137,14 +129,10 @@ def files_page(request: Request, problem: str, user: Annotated[str, Depends(requ
     line_focus = build_line_focus_context(content, selected_line) if line_raw else None
     line_jump_requested = bool(line_raw)
     line_jump_missing = bool(line_jump_requested and line_focus is None)
-    message = ''
-    if not message and auto_message:
-        message = auto_message
     template_context = {
         'ctx': ctx,
-        'files': files,
-        'files_truncated': files_truncated,
-        'file_limit': runtime().config_values.WORKSPACE_FILE_LIST_LIMIT,
+        'files_truncated': listing.truncated,
+        'file_limit': file_limit,
         'selected': selected,
         'selected_name': PurePosixPath(selected).name if selected else '',
         'content': content,
@@ -326,14 +314,14 @@ def files_restore_default(
     )
 
 
-async def files_upload(
+def files_upload(
     request: Request,
     problem: str,
     user: Annotated[str, Depends(require_session_user)],
     upload: Annotated[UploadFile, File(...)],
     path: Annotated[str, Form()] = '',
     dir: Annotated[str, Form()] = '',
-):
+) -> RedirectResponse:
     ctx = _files_write_context(request, problem, user)
     workspace = Path(ctx['workspace']['path'])
     message = 'uploaded'
@@ -344,16 +332,16 @@ async def files_upload(
             if not upload_name or upload_name in {'.', '..'}:
                 raise ValueError('uploaded file name is required')
             selected = f'{dir}/{upload_name}' if dir else upload_name
-        uploaded_path, total_bytes = await runtime().workspace_file_service.upload_file(
+        selected, _ = runtime().workspace_file_service.upload_file(
             workspace,
             selected,
-            upload,
+            upload.file,
             require_allowed_root=False,
         )
     except (ValueError, OSError) as exc:
         message = str(exc)
     finally:
-        await upload.close()
+        upload.file.close()
     return redirect_response(
         _files_redirect_href(request, problem, path=selected, browse_dir=dir),
         status_code=303,

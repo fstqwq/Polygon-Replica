@@ -1,15 +1,14 @@
 import app.main_constant as _K
 from app.impl.auth.session import require_session_user
 
-import os
 import shutil
 import tempfile
 from pathlib import Path
-from typing import Annotated, TypedDict
+from typing import Annotated, Literal, TypedDict
 from urllib.parse import quote_plus, urlencode
 
 from fastapi import File, Form, HTTPException, Request, UploadFile, Depends
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import PlainTextResponse, RedirectResponse
 
 from app.impl.auth.shared import redirect_response, template_response
 from app.impl.contest.workspace_scope import contest_workspace_context_from_request
@@ -24,7 +23,6 @@ from app.impl.workspace.context_operation import (
 from app.main_util import (
     enforce_textarea_max_bytes,
     problem_slug_leaf,
-    write_upload_file_limited,
 )
 from app.service.platform.workspace_path import (
     normalize_workspace_rel_path,
@@ -659,126 +657,73 @@ def statement_compile_asset_delete(
     )
 
 
-async def statement_compile_asset_upload(
+def statement_compile_asset_upload(
     problem: str,
     user: Annotated[str, Depends(require_session_user)],
     upload: Annotated[UploadFile, File()],
     path: Annotated[str, Form()] = "",
-    page: Annotated[str, Form()] = 'statement',
-    language: Annotated[str, Form()] = '',
-):
-    target_page = normalize_statement_target_page(page)
-    ctx = page_ctx(problem, user, refresh_status=False)
-    require_write_access(ctx)
-    workspace = Path(ctx['workspace']['path'])
-    try:
-        current_language = selected_statement_language(workspace, language)
-    except ValueError as exc:
-        return redirect_response(
-            statement_redirect_url(problem, user, target_page, language=resolve_statement_page_language(workspace, language)),
-            status_code=303,
-            message=str(exc),
-        )
-    message = 'statement asset uploaded'
-    tmp_path: Path | None = None
-    target_rel = ''
-    try:
-        target_rel = normalize_statement_compile_asset_target(path, upload_filename=upload.filename or "")
-        with runtime().workspace_service.workspace_lock(workspace):
-            asset_abs = safe_workspace_path(workspace, target_rel)
-            if asset_abs.exists() and asset_abs.is_dir():
-                raise ValueError('statement asset target must be a file path')
-            asset_abs.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp_name = tempfile.mkstemp(prefix=f'.upload-{asset_abs.name}.', suffix='.tmp', dir=str(asset_abs.parent))
-            tmp_path = Path(tmp_name)
-            try:
-                with os.fdopen(fd, 'wb') as out:
-                    await write_upload_file_limited(
-                        upload,
-                        out,
-                        label='statement asset',
-                        max_bytes=runtime().config_values.integer("UPLOAD_MAX_BYTES"),
-                    )
-                os.replace(tmp_path, asset_abs)
-                tmp_path = None
-            except Exception:
-                if tmp_path is not None:
-                    tmp_path.unlink(missing_ok=True)
-                    tmp_path = None
-                raise
-    except (ValueError, OSError) as exc:
-        message = str(exc)
-    except HTTPException as exc:
-        message = str(exc.detail)
-    finally:
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
-    return redirect_response(
-        statement_redirect_url(problem, user, target_page, language=current_language),
-        status_code=303,
-        message=message,
+    page: Annotated[str, Form()] = "statement",
+    language: Annotated[str, Form()] = "",
+) -> RedirectResponse:
+    return _upload_statement_file(
+        problem, user, upload, path, page, language, kind="asset",
     )
 
 
-async def statement_attachment_upload(
+def statement_attachment_upload(
     problem: str,
     user: Annotated[str, Depends(require_session_user)],
     upload: Annotated[UploadFile, File()],
     path: Annotated[str, Form()] = "",
-    page: Annotated[str, Form()] = 'statement',
-    language: Annotated[str, Form()] = '',
-):
+    page: Annotated[str, Form()] = "statement",
+    language: Annotated[str, Form()] = "",
+) -> RedirectResponse:
+    return _upload_statement_file(
+        problem, user, upload, path, page, language, kind="attachment",
+    )
+
+
+def _upload_statement_file(
+    problem: str,
+    user: str,
+    upload: UploadFile,
+    path: str,
+    page: str,
+    language: str,
+    *,
+    kind: Literal["asset", "attachment"],
+) -> RedirectResponse:
     target_page = normalize_statement_target_page(page)
     ctx = page_ctx(problem, user, refresh_status=False)
     require_write_access(ctx)
-    workspace = Path(ctx['workspace']['path'])
+    workspace = Path(ctx["workspace"]["path"])
     try:
         current_language = selected_statement_language(workspace, language)
     except ValueError as exc:
         return redirect_response(
-            statement_redirect_url(problem, user, target_page, language=resolve_statement_page_language(workspace, language)),
-            status_code=303,
+            statement_redirect_url(
+                problem, user, target_page,
+                language=resolve_statement_page_language(workspace, language),
+            ),
             message=str(exc),
         )
-    message = 'attachment uploaded'
-    tmp_path: Path | None = None
-    target_rel = ''
     try:
-        target_rel = normalize_contestant_attachment_target(
-            path, upload_filename=upload.filename or ""
+        if kind == "asset":
+            label = "statement asset"
+            target = normalize_statement_compile_asset_target(path, upload_filename=upload.filename or "")
+        else:
+            label = "attachment"
+            target = normalize_contestant_attachment_target(path, upload_filename=upload.filename or "")
+        runtime().workspace_file_service.upload_file(
+            workspace, target, upload.file, require_allowed_root=True, label=label,
         )
-        with runtime().workspace_service.workspace_lock(workspace):
-            attachment_abs = safe_workspace_path(workspace, target_rel)
-            if attachment_abs.exists() and attachment_abs.is_dir():
-                raise ValueError('attachment target must be a file path')
-            attachment_abs.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp_name = tempfile.mkstemp(prefix=f'.upload-{attachment_abs.name}.', suffix='.tmp', dir=str(attachment_abs.parent))
-            tmp_path = Path(tmp_name)
-            try:
-                with os.fdopen(fd, 'wb') as out:
-                    await write_upload_file_limited(
-                        upload,
-                        out,
-                        label='attachment',
-                        max_bytes=runtime().config_values.integer("UPLOAD_MAX_BYTES"),
-                    )
-                os.replace(tmp_path, attachment_abs)
-                tmp_path = None
-            except Exception:
-                if tmp_path is not None:
-                    tmp_path.unlink(missing_ok=True)
-                    tmp_path = None
-                raise
+        message = f"{label} uploaded"
     except (ValueError, OSError) as exc:
         message = str(exc)
     except HTTPException as exc:
         message = str(exc.detail)
-    finally:
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
     return redirect_response(
         statement_redirect_url(problem, user, target_page, language=current_language),
-        status_code=303,
         message=message,
     )
 

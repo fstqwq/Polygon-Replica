@@ -7,11 +7,16 @@ from tests.db_helpers import (
 )
 
 import asyncio
+import io
 import json
+import os
+import threading
 import uuid
 from pathlib import Path
+from unittest.mock import patch
 
-from fastapi import HTTPException
+import httpx
+from fastapi import HTTPException, UploadFile
 from starlette.requests import Request
 
 from tests.common import (
@@ -19,7 +24,7 @@ from tests.common import (
     override_config_values,
 )
 from tests.identity_helpers import canonical_test_verification_id
-from app.main import runtime
+from app.main import app, runtime
 from app.impl.problem.checker import checker_rename_source, checker_set_standard
 from app.impl.problem.file import (
     files_create_template,
@@ -47,7 +52,7 @@ from app.impl.root.auth_pages import auth_password_meta, login_page
 from app.config import CONFIG_REGISTRY
 from app.service.verification.lifecycle import PlannedTask, verification_task_id
 from app.service.verification.types import VerificationTaskStatus
-from tests.ui_support import _extract_hidden_input_value, _register_with_password_envelope
+from tests.ui_support import AUTH_COOKIE_NAME, _extract_hidden_input_value, _register_with_password_envelope
 
 db = runtime.db
 workspace_service = runtime.workspace_service
@@ -62,8 +67,6 @@ def _request(
     method: str = "GET",
     headers: list[tuple[bytes, bytes]] | None = None,
 ) -> Request:
-    from app.main import app
-
     return Request(
         {
             "type": "http",
@@ -88,24 +91,6 @@ def _post_request(path: str, *, origin: str = "http://testserver") -> Request:
 
 class TestSecurity(E2ETestBase):
     seed_default_workspace = True
-
-    class _FakeUpload:
-        def __init__(self, data: bytes):
-            self._buf = data
-            self._offset = 0
-
-        async def read(self, size: int = -1) -> bytes:
-            if size is None or size < 0:
-                size = len(self._buf) - self._offset
-            if self._offset >= len(self._buf):
-                return b""
-            end = min(len(self._buf), self._offset + int(size))
-            chunk = self._buf[self._offset : end]
-            self._offset = end
-            return chunk
-
-        async def close(self) -> None:
-            return None
 
     def _traversal_target(self, filename: str) -> Path:
         workspace = Path(workspace_service.ensure_workspace("alice/sample", "alice"))
@@ -416,15 +401,12 @@ class TestSecurity(E2ETestBase):
     def test_files_upload_rejects_path_traversal_escape(self) -> None:
         marker = self._traversal_target(f"files-upload-escape-{uuid.uuid4().hex[:8]}.txt")
         marker.unlink(missing_ok=True)
-        upload = self._FakeUpload(b"owned\n")
-        response = asyncio.run(
-            files_upload(
-                request=_request("/problems/alice/sample/files/upload"),
-                problem="alice/sample",
-                user="alice",
-                path="../../" + marker.name,
-                upload=upload,
-            )
+        response = files_upload(
+            request=_request("/problems/alice/sample/files/upload"),
+            problem="alice/sample",
+            user="alice",
+            path="../../" + marker.name,
+            upload=UploadFile(io.BytesIO(b"owned\n")),
         )
         self.assertEqual(response.status_code, 303)
         self.assertFalse(marker.exists())
@@ -442,25 +424,85 @@ class TestSecurity(E2ETestBase):
         ws = Path(workspace_service.ensure_workspace("alice/sample", "alice"))
         self.assertFalse((ws / "notes/oversized.txt").exists())
 
-    def test_files_upload_rejects_payload_over_shared_upload_limit(self) -> None:
-        upload = self._FakeUpload(b"x" * 1025)
+    def test_blocked_upload_keeps_other_requests_responsive_and_publishes_atomically(self) -> None:
+        workspace = workspace_service.ensure_workspace("alice/sample", "alice")
+        target = workspace / "upload.txt"
+        target.write_bytes(b"previous")
+        user = workspace_service.ensure_user("alice")
+        token = runtime.auth_service.create_session_for_user(user["id"])
+        entered = threading.Event()
+        release = threading.Event()
+        replace = os.replace
+
+        def blocked_replace(source: str, destination: Path) -> None:
+            if destination == target:
+                entered.set()
+                if not release.wait(10):
+                    raise AssertionError("upload was not released")
+            replace(source, destination)
+
+        async def exercise() -> None:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="https://testserver",
+            ) as client:
+                uploading = asyncio.create_task(client.post(
+                    "/problems/alice/sample/files/upload",
+                    headers={"cookie": f"{AUTH_COOKIE_NAME}={token}", "origin": "https://testserver"},
+                    files={"upload": (target.name, b"replacement")},
+                ))
+                try:
+                    self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+                    other = await asyncio.wait_for(client.get("/static/js/core.js"), timeout=3)
+                    self.assertEqual(other.status_code, 200)
+                    self.assertEqual(target.read_bytes(), b"previous")
+                finally:
+                    release.set()
+                    response = await uploading
+                self.assertEqual(response.status_code, 303)
+
+        with patch.object(os, "replace", side_effect=blocked_replace):
+            asyncio.run(exercise())
+        self.assertEqual(target.read_bytes(), b"replacement")
+
+    def test_oversize_upload_preserves_existing_file_and_cleans_staging(self) -> None:
+        workspace = workspace_service.ensure_workspace("alice/sample", "alice")
+        folder = workspace / "notes"
+        folder.mkdir(exist_ok=True)
+        target = folder / "upload.txt"
+        target.write_bytes(b"original")
+        limit = 1024 * 1024
         override_config_values(
             self,
             runtime.config_values,
-            UPLOAD_MAX_BYTES=1024,
+            UPLOAD_MAX_BYTES=limit,
         )
-        response = asyncio.run(
-            files_upload(
-                request=_request("/problems/alice/sample/files/upload"),
-                problem="alice/sample",
-                user="alice",
-                path="notes/upload-too-large.txt",
-                upload=upload,
-            )
+        response = files_upload(
+            request=_request("/problems/alice/sample/files/upload"),
+            problem="alice/sample",
+            user="alice",
+            path="notes/upload.txt",
+            upload=UploadFile(io.BytesIO(b"x" * (limit + 1))),
         )
         self.assertEqual(response.status_code, 303)
-        ws = Path(workspace_service.ensure_workspace("alice/sample", "alice"))
-        self.assertFalse((ws / "notes/upload-too-large.txt").exists())
+        self.assertEqual(target.read_bytes(), b"original")
+        self.assertEqual(list(folder.iterdir()), [target])
+
+    def test_files_new_preserves_uncommitted_contents_on_name_collision(self) -> None:
+        workspace = workspace_service.ensure_workspace("alice/sample", "alice")
+        target = workspace / "notes" / "draft.txt"
+        target.parent.mkdir(exist_ok=True)
+        target.write_bytes(b"unpublished draft\n")
+
+        response = files_new(
+            request=_request("/problems/alice/sample/files/new"),
+            problem="alice/sample",
+            user="alice",
+            dir="notes",
+            name=target.name,
+        )
+
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(target.read_bytes(), b"unpublished draft\n")
 
     def test_files_new_rejects_path_traversal_escape(self) -> None:
         marker = self._traversal_target(f"files-new-escape-{uuid.uuid4().hex[:8]}.txt")

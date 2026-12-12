@@ -20,7 +20,7 @@
       {% endfor %}
     </nav>
     {% if files_truncated %}
-    <p><em>Repository listing is capped at {{ file_limit }} entries; narrow by folder for complete browsing.</em></p>
+    <p><em>Showing the first {{ file_limit }} entries in this folder, with directories first.</em></p>
     {% endif %}
     <ul class="files-browser-list">
       {% for d in browser.directories %}

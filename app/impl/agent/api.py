@@ -1069,16 +1069,18 @@ async def agent_workspace_file(request: Request):
         return json_error_response(str(exc.detail), status_code=exc.status_code)
 
 
-async def agent_workspace_upload(request: Request, file: UploadFile = File(...)):
+def agent_workspace_upload(
+    request: Request,
+    file: UploadFile = File(...),
+    path: str = Form(""),
+) -> JSONResponse:
     identity = require_agent_problem(request, min_scope="workspace")
     ctx = _agent_problem_ctx(identity)
-    workspace = Path(str(ctx["workspace"]["path"])).resolve()
-    form = await request.form()
-    rel = str(form.get("path") or "").strip()
-    if not rel:
-        return json_error_response("path is required", status_code=400)
+    workspace = Path(ctx["workspace"]["path"]).resolve()
     try:
-        normalized, total_bytes = await runtime().workspace_file_service.upload_file(workspace, rel, file, require_allowed_root=True)
+        normalized, total_bytes = runtime().workspace_file_service.upload_file(
+            workspace, path, file.file, require_allowed_root=True,
+        )
         return _json_body({"ok": True, "path": normalized, "bytes": total_bytes})
     except HTTPException as exc:
         return json_error_response(str(exc.detail), status_code=exc.status_code)

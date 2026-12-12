@@ -1,14 +1,15 @@
 import base64
+import heapq
 import mimetypes
 import os
 import tempfile
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
-
-from fastapi import UploadFile
+from typing import BinaryIO
 
 from app.config import ConfigValues
-from app.main_util import enforce_textarea_max_bytes, write_upload_file_limited
+from app.main_util import enforce_textarea_max_bytes, write_fileobj_limited
 from app.service.platform.file_type import looks_like_binary_file
 from app.service.platform.workspace_path import (
     is_repository_answer_path,
@@ -31,6 +32,18 @@ class WorkspaceFileList:
     base_path: str
     entries: list[WorkspaceFileEntry]
     truncated: bool
+
+
+def _directory_entries(directory: Path, base_path: str) -> Iterator[WorkspaceFileEntry]:
+    prefix = f"{base_path}/" if base_path else ""
+    with os.scandir(directory) as children:
+        for child in children:
+            name = child.name
+            if name.startswith(".") or name != name.strip() or "\\" in name:
+                continue
+            is_dir = child.is_dir(follow_symlinks=False)
+            if is_dir or child.is_file(follow_symlinks=False):
+                yield WorkspaceFileEntry(path=prefix + name, is_dir=is_dir, is_file=not is_dir)
 
 
 @dataclass(frozen=True)
@@ -119,9 +132,18 @@ class WorkspaceFileService:
             )
         return WorkspaceFileList(base_path=normalized, entries=items, truncated=truncated)
 
-    def list_paths(self, workspace: Path, *, limit: int, require_allowed_root: bool) -> tuple[list[str], bool]:
-        listed = self.list_entries(workspace, "", limit=limit, require_allowed_root=require_allowed_root)
-        return ([entry.path for entry in listed.entries], listed.truncated)
+    def list_directory(self, workspace: Path, raw_path: str, *, limit: int) -> WorkspaceFileList:
+        """List one validated folder, applying the browser limit to its direct children."""
+        base_path = self.normalize_path(raw_path, allow_empty=True)
+        directory = safe_workspace_path(workspace, base_path, allow_workspace_root=True)
+        if not directory.is_dir():
+            base_path, directory = "", workspace
+        entries = heapq.nsmallest(
+            limit + 1,
+            _directory_entries(directory, base_path),
+            key=lambda entry: (not entry.is_dir, entry.path),
+        )
+        return WorkspaceFileList(base_path, entries[:limit], truncated=len(entries) > limit)
 
     def file_payload(self, workspace: Path, raw_path: str, *, require_allowed_root: bool) -> WorkspaceFilePayload:
         normalized = self.normalize_path(raw_path, require_allowed_root=require_allowed_root)
@@ -149,8 +171,7 @@ class WorkspaceFileService:
             content=content,
         )
 
-    def file_view(self, workspace: Path, raw_path: str, *, char_limit: int, require_allowed_root: bool) -> WorkspaceFileView:
-        normalized = self.normalize_path(raw_path, require_allowed_root=require_allowed_root)
+    def file_view(self, workspace: Path, normalized: str, *, char_limit: int) -> WorkspaceFileView:
         target = safe_workspace_path(workspace, normalized)
         media_type = ""
         is_pdf = False
@@ -190,7 +211,13 @@ class WorkspaceFileService:
         normalized = self.normalize_path(raw_path, require_allowed_root=require_allowed_root)
         self._reject_repository_answer_path(normalized)
         with self._workspace_service.workspace_lock(workspace):
-            self._git_service.write_file(workspace, normalized, "")
+            target = safe_workspace_path(workspace, normalized)
+            try:
+                target.touch(exist_ok=False)
+            except FileExistsError as exc:
+                raise ValueError("path already exists") from exc
+            except (FileNotFoundError, NotADirectoryError) as exc:
+                raise ValueError("current folder not found") from exc
         return normalized
 
     def create_directory(self, workspace: Path, raw_path: str, *, require_allowed_root: bool) -> str:
@@ -205,37 +232,37 @@ class WorkspaceFileService:
             target.mkdir()
         return normalized
 
-    async def upload_file(self, workspace: Path, raw_path: str, upload: UploadFile, *, require_allowed_root: bool) -> tuple[str, int]:
+    def upload_file(
+        self,
+        workspace: Path,
+        raw_path: str,
+        upload: BinaryIO,
+        *,
+        require_allowed_root: bool,
+        label: str = "uploaded file",
+    ) -> tuple[str, int]:
+        """Stream and publish the upload under one synchronous workspace lock."""
         normalized = self.normalize_path(raw_path, require_allowed_root=require_allowed_root)
         self._reject_repository_answer_path(normalized)
-        tmp_path: Path | None = None
-        total_bytes = 0
-        try:
-            with self._workspace_service.workspace_lock(workspace):
-                target = safe_workspace_path(workspace, normalized)
-                if target.exists() and target.is_dir():
-                    raise ValueError("upload target must be a file path")
-                target.parent.mkdir(parents=True, exist_ok=True)
-                fd, tmp_name = tempfile.mkstemp(prefix=f".upload-{target.name}.", suffix=".tmp", dir=str(target.parent))
-                tmp_path = Path(tmp_name)
-                try:
-                    with os.fdopen(fd, "wb") as out:
-                        total_bytes = await write_upload_file_limited(
-                            upload,
-                            out,
-                            max_bytes=self._config_values.integer("UPLOAD_MAX_BYTES"),
-                        )
-                    os.replace(tmp_path, target)
-                    tmp_path = None
-                except Exception:
-                    if tmp_path is not None:
-                        tmp_path.unlink(missing_ok=True)
-                        tmp_path = None
-                    raise
-        finally:
-            if tmp_path is not None:
-                tmp_path.unlink(missing_ok=True)
-        return (normalized, total_bytes)
+        with self._workspace_service.workspace_lock(workspace):
+            target = safe_workspace_path(workspace, normalized)
+            if target.is_dir():
+                raise ValueError("upload target must be a file path")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(prefix=".upload-", suffix=".tmp", dir=target.parent)
+            try:
+                with os.fdopen(fd, "wb") as out:
+                    total_bytes = write_fileobj_limited(
+                        upload,
+                        out,
+                        label=label,
+                        max_bytes=self._config_values.integer("UPLOAD_MAX_BYTES"),
+                    )
+                os.replace(tmp_name, target)
+            except BaseException:
+                Path(tmp_name).unlink(missing_ok=True)
+                raise
+        return normalized, total_bytes
 
     def rename_path(self, workspace: Path, raw_old_path: str, raw_new_path: str, *, require_allowed_root: bool) -> tuple[str, str]:
         old_path = self.normalize_path(raw_old_path, require_allowed_root=require_allowed_root)

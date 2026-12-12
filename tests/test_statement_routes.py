@@ -1,4 +1,3 @@
-import asyncio
 import io
 import shutil
 from pathlib import Path
@@ -120,15 +119,13 @@ class TestStatementRoutes(BackendE2ETestBase):
         ws = Path(runtime.workspace_service.workspace_context(self.problem, self.user)["workspace"]["path"])
         upload = UploadFile(io.BytesIO(b"PNG"), filename="diagram.png")
 
-        resp = asyncio.run(
-            statement_compile_asset_upload(
-                self.problem,
-                self.user,
-                path="figures/diagram.png",
-                upload=upload,
-                page="statement",
-                language="english",
-            )
+        resp = statement_compile_asset_upload(
+            self.problem,
+            self.user,
+            path="figures/diagram.png",
+            upload=upload,
+            page="statement",
+            language="english",
         )
 
         self.assertEqual(resp.status_code, 303)
@@ -141,15 +138,13 @@ class TestStatementRoutes(BackendE2ETestBase):
             io.BytesIO(b"print('ok')\n"), filename="guess_number_testing_tool.py"
         )
 
-        resp = asyncio.run(
-            statement_attachment_upload(
-                self.problem,
-                self.user,
-                path="tools/guess_number_testing_tool.py",
-                upload=upload,
-                page="statement",
-                language="english",
-            )
+        resp = statement_attachment_upload(
+            self.problem,
+            self.user,
+            path="tools/guess_number_testing_tool.py",
+            upload=upload,
+            page="statement",
+            language="english",
         )
 
         self.assertEqual(resp.status_code, 303)

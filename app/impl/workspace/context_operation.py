@@ -26,6 +26,7 @@ from app.service.problem.query import (
 from app.service.access.policy import access_role
 from app.service.access.model import AccessRole
 from app.service.contest.service import ContestOverview
+from app.service.workspace.files import WorkspaceFileList
 
 
 _STANDARD_CHECKER_CACHE_TTL_SEC = 2.0
@@ -173,21 +174,6 @@ def build_line_focus_context(text: str, line: int, radius: int=2) -> dict | None
         snippet.append(f'{marker} {ln:5d} | {rows[ln - 1]}')
     return {'start': start, 'end': end, 'line': target, 'text': '\n'.join(snippet)}
 
-def _normalize_repo_dir(raw: str | None) -> str:
-    text = '' if raw is None else raw.strip().replace('\\', '/')
-    if not text:
-        return ''
-    if text.startswith('/'):
-        return ''
-    parts: list[str] = []
-    for part in text.split('/'):
-        item = part.strip()
-        if not item or item == '.':
-            continue
-        if item == '..':
-            return ''
-        parts.append(item)
-    return '/'.join(parts)
 
 class RepoBrowserEntry(TypedDict):
     name: str
@@ -207,62 +193,22 @@ class RepoBrowserContext(TypedDict):
 
 
 def build_repo_browser_context(
-    workspace: Path,
-    paths: list[str],
-    browse_dir: str,
+    listing: WorkspaceFileList,
     *,
     root_label: str,
 ) -> RepoBrowserContext:
-    entries: list[tuple[str, bool]] = []
-    for rel in paths:
-        if not rel:
-            continue
-        is_dir = False
-        try:
-            abs_path = safe_workspace_path(workspace, rel)
-            is_dir = abs_path.exists() and abs_path.is_dir()
-        except HTTPException:
-            pass
-        entries.append((rel, is_dir))
-    dir_norm = _normalize_repo_dir(browse_dir)
-    prefix = f'{dir_norm}/' if dir_norm else ''
-    if dir_norm and (not any((full == dir_norm or full.startswith(prefix) for full, _is_dir in entries))):
-        dir_norm = ''
-        prefix = ''
-    child_dirs: dict[str, str] = {}
-    child_files: list[RepoBrowserEntry] = []
-    for full, is_dir in entries:
-        if full == dir_norm:
-            continue
-        if prefix and (not full.startswith(prefix)):
-            continue
-        rel = full[len(prefix):] if prefix else full
-        if not rel:
-            continue
-        if '/' in rel:
-            name = rel.split('/', 1)[0]
-            if name not in child_dirs:
-                child_dirs[name] = f'{prefix}{name}' if prefix else name
-        elif is_dir:
-            if rel not in child_dirs:
-                child_dirs[rel] = f'{prefix}{rel}' if prefix else rel
-        else:
-            child_files.append({'name': rel, 'path': f'{prefix}{rel}' if prefix else rel})
-    dirs: list[RepoBrowserEntry] = [
-        {'name': name, 'path': child_dirs[name]}
-        for name in sorted(child_dirs)
-    ]
-    files: list[RepoBrowserEntry] = sorted(
-        child_files,
-        key=lambda row: row['name'],
-    )
+    dirs: list[RepoBrowserEntry] = []
+    files: list[RepoBrowserEntry] = []
+    for entry in listing.entries:
+        target = dirs if entry.is_dir else files
+        target.append({'name': entry.path.rsplit('/', 1)[-1], 'path': entry.path})
     breadcrumbs: list[RepoBrowserBreadcrumb] = [{'label': root_label, 'path': ''}]
     current_path = ''
-    for part in dir_norm.split('/') if dir_norm else []:
+    for part in Path(listing.base_path).parts:
         current_path = f'{current_path}/{part}' if current_path else part
         breadcrumbs.append({'label': part, 'path': current_path})
     return {
-        'directory': dir_norm,
+        'directory': listing.base_path,
         'breadcrumbs': breadcrumbs,
         'directories': dirs,
         'files': files,
